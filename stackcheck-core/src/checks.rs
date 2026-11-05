@@ -1189,14 +1189,36 @@ pub fn published_ports_from_ps(output: &str) -> std::collections::HashSet<u16> {
         let Some((host_side, _)) = chunk.split_once("->") else {
             continue;
         };
-        let Some((_, port)) = host_side.trim().rsplit_once(':') else {
+        let Some((_, host_port)) = host_side.trim().rsplit_once(':') else {
             continue;
         };
-        if let Ok(port) = port.parse::<u16>() {
+        for port in expand_port_spec(host_port.trim()) {
             ours.insert(port);
         }
     }
     ours
+}
+
+/// `3102` → `[3102]`；`3102-3103` → `[3102, 3103]`。
+///
+/// Docker 会把**相邻端口折叠成区间**展示（`127.0.0.1:3102-3103->3102-3103/tcp`，
+/// 典型于 `3102`、`3103` 连号的栈）。只认单端口会让本栈自己的端口漏进"别人占用"，
+/// 于是 `port.available` 在升级时（栈正在跑）每次误报 —— 2026-11-05 现场即此。
+///
+/// 宽度上限 1024：区间只是 docker 的展示形式，正常不会很长；给个上限防止异常输入
+/// （`1-65535`）把集合撑爆。
+fn expand_port_spec(spec: &str) -> Vec<u16> {
+    let (start, end) = match spec.split_once('-') {
+        Some((first, last)) => (first.trim(), last.trim()),
+        None => (spec, spec),
+    };
+    let (Ok(start), Ok(end)) = (start.parse::<u16>(), end.parse::<u16>()) else {
+        return Vec::new();
+    };
+    if end < start || end - start >= 1024 {
+        return Vec::new();
+    }
+    (start..=end).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1560,3 +1582,41 @@ pub fn image_reachable_with(
 }
 
 // ── 测试 ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::published_ports_from_ps;
+
+    /// 现场原样：docker 把 3102 / 3103 折叠成区间。
+    #[test]
+    fn published_ports_expand_collapsed_ranges() {
+        let output = "127.0.0.1:3102-3103->3102-3103/tcp, 10.168.0.149:443->3100/tcp, \
+                      127.0.0.1:18083->3101/tcp";
+        let ours = published_ports_from_ps(output);
+
+        assert!(ours.contains(&3102), "区间起点漏了：{ours:?}");
+        assert!(ours.contains(&3103), "区间终点漏了：{ours:?}");
+        assert!(ours.contains(&443) && ours.contains(&18083));
+        assert_eq!(ours.len(), 4);
+    }
+
+    /// 多容器（多行）+ IPv6 + 未发布的 `80/tcp`。
+    #[test]
+    fn published_ports_handle_multiline_and_ipv6() {
+        let output = "80/tcp, 0.0.0.0:8443->443/tcp\n\
+                      127.0.0.1:55432->5432/tcp, [::1]:9000-9001->9000-9001/tcp";
+        let ours = published_ports_from_ps(output);
+
+        assert!(ours.contains(&8443), "宿主侧是 8443（容器内 443）");
+        assert!(ours.contains(&55432));
+        assert!(ours.contains(&9000) && ours.contains(&9001));
+        assert!(!ours.contains(&80), "未发布到宿主的端口不算");
+    }
+
+    /// 非法 / 离谱区间不能把集合撑爆，也不能误当成自己的端口。
+    #[test]
+    fn published_ports_ignore_unparsable_and_oversized_ranges() {
+        let output = "127.0.0.1:1-65535->1-65535/tcp, 127.0.0.1:x->y/tcp, 3100->1/tcp";
+        assert!(published_ports_from_ps(output).is_empty());
+    }
+}
