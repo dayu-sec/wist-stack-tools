@@ -4,6 +4,32 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-10
+
+**上提最后一批评据：容器 gid 与 bind 源类型。**
+
+### Added
+
+- **`prereq.container_gid`** — 部署账号是否已在 compose 里**有 bind 挂载的非 root 服务**的 gid
+  组里。`gops sys perms --apply` 只做 `chmod`/`chgrp`，而内核按**数字** gid 判权限：
+  缺组时 localize 最后一步会整片 `Operation not permitted`，而修复需要 root —— 所以只能
+  在前置里一次抳下。一并搬过来的助手（`compose_services` / `compose_container_gids` /
+  `parse_process_identity` / `body_user` / `parse_user_gid` / `body_has_bind` /
+  `inline_volumes_have_bind` / `volume_entry_is_bind`）现在是 `pub`，其它栈可以直接用。
+- **`layout.bind_source_type`** — bind 给容器的**文件**在宿主上必须是文件：docker 对缺失的
+  bind 源不报错，而是建一个同名**目录**顶上，于是 `*.pem` 变成目录，把它当 `SSL_CERT_FILE`
+  的服务直接崩（容器无限重启）。同批搬入 `compose_bind_mounts` / `short_mount(s)` /
+  `target_looks_like_file` / `unquote_str`。
+
+### Changed
+
+- `ProcessIdentity` 的 `uid` / `groups` 改为 `pub`（调用方与测试需要断言）。
+
+### Added（测试）
+
+- 3 个：`compose_services` 的块切分、`target_looks_like_file` 的边界（目录 / 尾斜杠 /
+  `..`）、以及 `bind_source_type` 把「源是目录、目标像文件」报成阻断。
+
 ## [0.3.0] - 2026-12-10
 
 **`Profile` 没了：栈结构也是数据。**

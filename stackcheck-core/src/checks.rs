@@ -2028,6 +2028,574 @@ pub fn image_reachable_with(
     )]
 }
 
+// ── 13. 容器 gid（`gops sys perms` 的现场前提） ──────────────────────────
+
+/// 挂载源路径的宿主落点（**不做词法归一** —— 这里要的是「配置里写的那个路径现在的形态」）。
+fn resolve(stack: &Stack, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        stack.at(raw)
+    }
+}
+
+/// `prereq.container_gid`：部署账号是否已在 compose 里**有 bind 挂载的非 root 服务**的 gid 组里。
+///
+/// 为什么算前置：`gops sys perms --apply` 以部署账号身份只做 `chmod`/`chgrp`，而内核判定
+/// `chgrp` 用的是「进程凭据里有没有这个 gid」（按**数字**比对，与 `/etc/group` 里有没有名字无关）。
+/// 缺这一步时 localize 最后一步会整片 `Operation not permitted`（`0 项待修 / N 项失败`），
+/// 而修复要 root（`usermod -aG`）、gops 明确不提权 —— 所以只能在这里一次性拦下。
+///
+/// 判据只看**有 bind 挂载**的服务：只用 named volume 的服务不需要宿主属组对齐。
+pub fn prereq_container_gid(stack: &Stack) -> Vec<Finding> {
+    const CODE: &str = "prereq.container_gid";
+
+    if !cfg!(target_os = "linux") {
+        return vec![Finding::ok(
+            CODE,
+            "非 Linux，跳过容器组检查",
+            "`gops sys perms` 只在 Linux 生效（macOS 上 bind 挂载不参与对齐）",
+        )];
+    }
+    let Some(compose_path) = compose_file(stack) else {
+        return Vec::new(); // 缺 compose 已由 layout.mounts 判
+    };
+    let Ok(compose) = fs::read_to_string(&compose_path) else {
+        return vec![Finding::warn(
+            CODE,
+            "读不到 compose，跳过容器组检查",
+            compose_path.display().to_string(),
+        )];
+    };
+    let (required, unnamed) = compose_container_gids(&compose);
+    if required.is_empty() && unnamed.is_empty() {
+        return vec![Finding::ok(CODE, "没有需要宿主属组对齐的非 root 服务", "")];
+    }
+    let Some(identity) = process_identity() else {
+        return vec![
+            Finding::warn(
+                CODE,
+                "读不到进程身份，跳过容器组检查",
+                "/proc/self/status 不可读",
+            )
+            .with_hint("手工确认：`id -G` 输出里应包含 compose 里服务 `user:` 的 gid"),
+        ];
+    };
+    container_gid_findings(CODE, &required, &unnamed, &identity)
+}
+
+/// 纯函数：给定「需要哪些 gid」与「当前进程的组」，产出判据（单测直接喂结果）。
+pub fn container_gid_findings(
+    code: &str,
+    required: &BTreeMap<u32, Vec<String>>,
+    unnamed: &[String],
+    identity: &ProcessIdentity,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+
+    // root 能 chgrp 到任意 gid，不存在「成员缺失」。
+    if identity.uid == 0 {
+        out.push(Finding::ok(
+            code,
+            "以 root 运行，跳过容器组检查",
+            "root 可 chgrp 到任意 gid（但 gops 的常规姿态是部署账号零 sudo）",
+        ));
+    } else {
+        let missing: Vec<(u32, &Vec<String>)> = required
+            .iter()
+            .filter(|(gid, _)| !identity.groups.contains(gid))
+            .map(|(gid, services)| (*gid, services))
+            .collect();
+        let groups = identity
+            .groups
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        if missing.is_empty() {
+            let have = required
+                .iter()
+                .map(|(gid, services)| format!("{gid}（{}）", services.join("、")))
+                .collect::<Vec<_>>()
+                .join("；");
+            out.push(Finding::ok(
+                code,
+                "部署账号已在容器 gid 组里",
+                format!("{have}；当前进程的组：{groups}"),
+            ));
+        } else {
+            let detail = missing
+                .iter()
+                .map(|(gid, services)| format!("{gid}（{}）", services.join("、")))
+                .collect::<Vec<_>>()
+                .join("；");
+            let gids = missing
+                .iter()
+                .map(|(gid, _)| gid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push(
+                Finding::fail(
+                    code,
+                    "部署账号不在容器 gid 组里，`gops sys perms --apply` 会整片失败",
+                    format!("缺：{detail}；当前进程的组：{groups}"),
+                )
+                .with_hint(format!(
+                    "管理员执行 `sudo groupadd -g <gid> <组名>`（该 gid 尚无组时）与 \
+                     `sudo usermod -aG {gids} <部署账号>`；**重新登录**（systemd 服务需重启单元）\
+                     后才生效，然后再跑 `gops sys localize`"
+                )),
+            );
+        }
+    }
+
+    // `user:` 是用户名时无法推导 gid：不阻断，但要说清楚为什么没法判。
+    if !unnamed.is_empty() {
+        out.push(
+            Finding::warn(
+                code,
+                "有服务用非数字 `user:`，无法推导宿主属组",
+                unnamed.join("；"),
+            )
+            .with_hint(
+                "写成 `user: \"<uid>:<gid>\"`，或在 `sys-prj.yml: perms.services.<name>` \
+                 声明 uid/gid（gops 会按它对齐）",
+            ),
+        );
+    }
+    out
+}
+
+/// 当前进程的身份（euid + 全部组）。直接读 `/proc/self/status`：
+/// 不 spawn 子进程、也不受 `id` 的参数语义影响。
+#[derive(Debug)]
+pub struct ProcessIdentity {
+    pub uid: u32,
+    pub groups: Vec<u32>,
+}
+
+pub fn process_identity() -> Option<ProcessIdentity> {
+    parse_process_identity(&fs::read_to_string("/proc/self/status").ok()?)
+}
+
+pub fn parse_process_identity(status: &str) -> Option<ProcessIdentity> {
+    let mut uid = None;
+    let mut egid = None;
+    let mut groups = Vec::new();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            groups = rest
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect();
+        }
+    }
+    let uid = uid?;
+    // `Groups:` 只有补充组，主组要单独加（linux 的 getgroups 也不含 egid）。
+    if let Some(gid) = egid {
+        groups.push(gid);
+    }
+    groups.sort_unstable();
+    groups.dedup();
+    Some(ProcessIdentity { uid, groups })
+}
+
+/// 从 compose 文本里取「有 bind 挂载的非 root 服务」的 gid。
+/// 返回（gid → 服务名，无法推导 gid 的服务描述）。
+pub fn compose_container_gids(compose: &str) -> (BTreeMap<u32, Vec<String>>, Vec<String>) {
+    let mut required: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut unnamed = Vec::new();
+
+    for (service, body) in compose_services(compose) {
+        if !body_has_bind(&body) {
+            continue;
+        }
+        let Some(user) = body_user(&body) else {
+            continue; // 没有 `user:` = root（Docker 语义），root 跳过
+        };
+        match parse_user_gid(&user) {
+            Some(0) => {}
+            Some(gid) => required.entry(gid).or_default().push(service),
+            None => unnamed.push(format!("{service}（user: {user}）")),
+        }
+    }
+    (required, unnamed)
+}
+
+/// 切出 `services:` 下每个服务名及其块内行。
+pub fn compose_services<'a>(compose: &'a str) -> Vec<(String, Vec<&'a str>)> {
+    let mut out: Vec<(String, Vec<&'a str>)> = Vec::new();
+    let mut in_services = false;
+    let mut services_indent = 0usize;
+    let mut service_indent: Option<usize> = None;
+
+    for line in compose.lines() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if !in_services {
+            if trimmed == "services:" {
+                in_services = true;
+                services_indent = indent;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent <= services_indent {
+            break; // 离开 services 块
+        }
+        match service_indent {
+            None => {
+                if trimmed.ends_with(':') {
+                    service_indent = Some(indent);
+                    out.push((trimmed.trim_end_matches(':').to_string(), Vec::new()));
+                }
+            }
+            Some(base) if indent == base => {
+                if trimmed.ends_with(':') {
+                    out.push((trimmed.trim_end_matches(':').to_string(), Vec::new()));
+                }
+            }
+            Some(base) if indent > base => {
+                if let Some(last) = out.last_mut() {
+                    last.1.push(line);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// 服务块里的 `user:`（去引号；空值视为未声明）。
+pub fn body_user(lines: &[&str]) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let rest = line.trim().strip_prefix("user:")?;
+        let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// `user: "<uid>:<gid>"` → `Some(gid)`；名字、只有 uid、值非法 → `None`。
+pub fn parse_user_gid(user: &str) -> Option<u32> {
+    let (uid, gid) = user.split_once(':')?;
+    uid.trim().parse::<u32>().ok()?;
+    gid.trim().parse::<u32>().ok()
+}
+
+/// 服务块里是否有 bind 挂载（命名卷不算：它不参与宿主属主对齐）。
+pub fn body_has_bind(lines: &[&str]) -> bool {
+    let mut in_volumes = false;
+    let mut volumes_indent = 0usize;
+    for line in lines {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(rest) = trimmed.strip_prefix("volumes:") {
+            let rest = rest.trim();
+            if rest.starts_with('[') {
+                if inline_volumes_have_bind(rest) {
+                    return true;
+                }
+                in_volumes = false;
+            } else {
+                in_volumes = true;
+                volumes_indent = indent;
+            }
+            continue;
+        }
+        if !in_volumes {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent <= volumes_indent {
+            in_volumes = false;
+            continue;
+        }
+        if volume_entry_is_bind(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn inline_volumes_have_bind(rest: &str) -> bool {
+    rest.trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .any(|entry| volume_entry_is_bind(entry.trim().trim_matches('"').trim_matches('\'')))
+}
+
+pub fn volume_entry_is_bind(entry: &str) -> bool {
+    let entry = entry.trim().trim_start_matches('-').trim();
+    // 长语法：`type: bind`
+    if let Some(rest) = entry.strip_prefix("type:") {
+        return rest.trim().trim_matches('"').trim_matches('\'') == "bind";
+    }
+    let entry = entry.trim_matches('"').trim_matches('\'');
+    let source = entry.split(':').next().unwrap_or_default();
+    // bind 的 source 是路径（相对 / 绝对 / 家目录 / 以变量给出）；命名卷是裸名字。
+    source.starts_with('.')
+        || source.starts_with('/')
+        || source.starts_with('~')
+        || source.contains('$')
+}
+
+// ── 7. compose 挂载源的类型 ────────────────────────────────
+
+/// bind 给容器的**文件**（`*.pem` / `*.toml` / `*.conf`）在宿主上必须是文件。
+///
+/// docker 对**缺失**的 bind 源不报错：它建一个同名**目录**顶上。于是
+/// `identity/gwlinkd/control-center.pem` 在容器里变成目录 —— 把它当 `SSL_CERT_FILE` 用的
+/// wparse 建 HTTP 客户端直接失败，容器无限重启（详见 `identity.trust_anchor` 记的那次事故）。
+///
+/// 判据只取一种形状：**源存在、是目录，而容器目标的末段长得像文件名**。不猜方向，
+/// 也不报「文件挂到目录目标」：那种错位在 docker 里直接报错，不会静默。
+pub fn bind_source_type(stack: &Stack) -> Vec<Finding> {
+    const CODE: &str = "layout.bind_source_type";
+
+    let Some(compose_path) = compose_file(stack) else {
+        return vec![
+            Finding::fail(
+                CODE,
+                "找不到 compose 文件",
+                "按 gops 的候选顺序都没找到，无法校对挂载源类型",
+            )
+            .with_hint("确认栈目录完整（`sys/docker-compose.yml` 随制品发布）"),
+        ];
+    };
+    let Ok(compose) = fs::read_to_string(&compose_path) else {
+        return vec![Finding::warn(
+            CODE,
+            "读不到 compose 文件，跳过挂载源类型检查",
+            compose_path.display().to_string(),
+        )];
+    };
+
+    let mut wrong = Vec::new();
+    let mut checked = 0usize;
+    for (service, source, target) in compose_bind_mounts(&compose) {
+        if !target_looks_like_file(&target) {
+            continue;
+        }
+        // 变量源（`${PACKAGE_DIR}`）与家目录源不在这里判：它们的落点由別处的派生值保证。
+        if source.contains('$') || source.starts_with('~') {
+            continue;
+        }
+        let source_path = resolve(stack, source.trim());
+        // 源**不存在**不归本条（gops 的 mount 检查会报），这里只抓「存在但类型错」。
+        if !source_path.exists() {
+            continue;
+        }
+        checked += 1;
+        if source_path.is_dir() {
+            wrong.push(format!("{service}: {source} → {target}（源是目录）"));
+        }
+    }
+
+    if wrong.is_empty() {
+        vec![Finding::ok(
+            CODE,
+            "文件类挂载源都是文件",
+            format!("检查 {checked} 项（变量源与缺失源不在此判）"),
+        )]
+    } else {
+        vec![
+            Finding::fail(CODE, "有文件类挂载源在宿主上是个目录", wrong.join("；")).with_hint(
+                "这是「源文件缺失 + 曾经 `up` 过」留下的空目录（docker 自己建的）：\
+                 删掉它（`rmdir <路径>`，空目录才能删），再把真正的文件补回去",
+            ),
+        ]
+    }
+}
+
+/// 容器目标末段是否长得像文件（含 `.`，且不是 `..`/隐藏目录名）。
+pub fn target_looks_like_file(target: &str) -> bool {
+    let name = target
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    name.contains('.') && name != "." && name != ".."
+}
+
+/// 从 compose 文本里取所有 bind 挂载的（服务、源、容器路径）。
+///
+/// 只认三种写法：短语法 `./a:/b[:ro]`、长语法 `type: bind` + `source`/`target`、
+/// 以及内联数组。命名卷（`metrics_data:/storage`）跳过 —— 它们的「源」不是宿主路径。
+pub fn compose_bind_mounts(compose: &str) -> Vec<(String, String, String)> {
+    /// 长语法正在收集的一条。
+    #[derive(Default)]
+    struct Entry {
+        kind: Option<String>,
+        source: Option<String>,
+        target: Option<String>,
+    }
+
+    /// 把一条长语法条目定型；不是 bind 或字段不齐就丢掉。
+    fn push_entry(out: &mut Vec<(String, String, String)>, service: &str, entry: Option<Entry>) {
+        let Some(entry) = entry else { return };
+        if entry.kind.as_deref().is_some_and(|kind| kind != "bind") {
+            return;
+        }
+        if let (Some(source), Some(target)) = (entry.source, entry.target) {
+            out.push((service.to_string(), source, target));
+        }
+    }
+
+    let mut out = Vec::new();
+
+    for (service, body) in compose_services(compose) {
+        let mut in_volumes = false;
+        let mut volumes_indent = 0usize;
+        let mut current: Option<Entry> = None;
+
+        for line in &body {
+            let trimmed = line.trim();
+            let indent = line.len() - line.trim_start().len();
+
+            if let Some(rest) = trimmed.strip_prefix("volumes:") {
+                let rest = rest.trim();
+                if rest.starts_with('[') {
+                    for (source, target) in short_mounts(rest) {
+                        out.push((service.clone(), source, target));
+                    }
+                    in_volumes = false;
+                } else {
+                    in_volumes = true;
+                    volumes_indent = indent;
+                }
+                continue;
+            }
+            if !in_volumes {
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if indent <= volumes_indent {
+                in_volumes = false;
+                continue;
+            }
+
+            if let Some(rest) = trimmed.strip_prefix('-') {
+                push_entry(&mut out, &service, current.take());
+                let rest = rest.trim();
+                if let Some(kind) = rest.strip_prefix("type:") {
+                    current = Some(Entry {
+                        kind: Some(unquote_str(kind).to_string()),
+                        ..Entry::default()
+                    });
+                } else if let Some((source, target)) = short_mount(rest) {
+                    out.push((service.clone(), source, target));
+                }
+                continue;
+            }
+
+            if let Some(entry) = current.as_mut() {
+                if let Some(value) = trimmed.strip_prefix("source:") {
+                    entry.source = Some(unquote_str(value).to_string());
+                } else if let Some(value) = trimmed.strip_prefix("target:") {
+                    entry.target = Some(unquote_str(value).to_string());
+                } else if let Some(value) = trimmed.strip_prefix("type:") {
+                    entry.kind = Some(unquote_str(value).to_string());
+                }
+            }
+        }
+
+        push_entry(&mut out, &service, current.take());
+    }
+
+    out
+}
+
+/// 内联数组 `[\"./a:/b\", \"./c:/d:ro\"]` → 短语法对。
+pub fn short_mounts(rest: &str) -> Vec<(String, String)> {
+    rest.trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .filter_map(|entry| short_mount(entry.trim()))
+        .collect()
+}
+
+/// `./a:/b[:ro]` → `(./a, /b)`；命名卷 / 非法条目 → `None`。
+pub fn short_mount(entry: &str) -> Option<(String, String)> {
+    let entry = unquote_str(entry.trim());
+    // 长语法字段行不是挂载条目。
+    if entry.contains("type:") || entry.starts_with("source:") || entry.starts_with("target:") {
+        return None;
+    }
+    let mut parts = entry.split(':');
+    let source = parts.next()?.trim();
+    let target = parts.next()?.trim();
+    if !volume_entry_is_bind(entry) || source.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((source.to_string(), target.to_string()))
+}
+
+pub fn unquote_str(value: &str) -> &str {
+    value.trim_matches('"').trim_matches('\'').trim()
+}
+
+// ── 容器 gid / 挂载源类型（从 gateway 上提） ──────────────────────
+
+#[test]
+fn compose_services_splits_blocks_and_ignores_indented_keys() {
+    let compose = "\nservices:\n  gwlinkd:\n    image: x\n    user: \"999:999\"\n    volumes:\n      - ./a:/b\n  web:\n    image: y\n";
+    let services = compose_services(compose);
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0].0, "gwlinkd");
+    assert!(
+        services[0].1.iter().any(|line| line.contains("user:")),
+        "{:?}",
+        services[0].1
+    );
+    assert!(
+        !services[0]
+            .1
+            .iter()
+            .any(|line| line.trim_start().starts_with("web:")),
+        "{:?}",
+        services[0].1
+    );
+}
+
+#[test]
+fn target_that_looks_like_a_file_is_recognized() {
+    assert!(target_looks_like_file("/data/control-center.pem"));
+    assert!(target_looks_like_file("/etc/nginx/nginx.conf"));
+    assert!(!target_looks_like_file("/data/packages"));
+    assert!(!target_looks_like_file("/data/packages/"));
+    assert!(!target_looks_like_file("/data/.."));
+}
+
+#[test]
+fn bind_source_type_flags_a_directory_where_a_file_is_expected() {
+    let dir = std::env::temp_dir().join(format!("wist-core-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sys")).expect("mkdir");
+    std::fs::create_dir_all(dir.join("identity/gwlinkd/control-center.pem")).expect("mkdir");
+    std::fs::write(
+            dir.join("sys/docker-compose.yml"),
+            "services:\n  gwlinkd:\n    volumes:\n      - ./identity/gwlinkd/control-center.pem:/data/control-center.pem\n",
+        )
+        .expect("write");
+    let finding = bind_source_type(&Stack::new(&dir));
+    assert_eq!(finding[0].status, crate::Status::Fail, "{finding:#?}");
+    assert!(
+        finding[0].detail.contains("control-center.pem"),
+        "{finding:#?}"
+    );
+}
+
 // ── 测试 ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
