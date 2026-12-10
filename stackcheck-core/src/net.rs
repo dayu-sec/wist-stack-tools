@@ -84,7 +84,8 @@ pub fn dns_faces(stack: &Stack, vars: &Vars) -> Finding {
 
     let mut lines: Vec<String> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
-    for var in &schema.domains {
+    for entry in &schema.domains {
+        let var = entry.var();
         let Some(domain) = vars.get(var) else {
             continue;
         };

@@ -285,12 +285,12 @@ pub fn is_placeholder(value: &str) -> bool {
         || lowered.contains("changeme")
 }
 
-pub fn domain_value(vars: &Vars, spec: &crate::profile::DomainSpec) -> Option<String> {
-    if let Some(raw) = vars.get(spec.var) {
+pub fn domain_value(vars: &Vars, entry: &crate::schema::DomainEntry) -> Option<String> {
+    if let Some(raw) = vars.get(entry.var()) {
         return Some(raw.to_string());
     }
-    let derive = spec.derive.as_ref()?;
-    let from = vars.get(derive.from)?;
+    let derive = entry.derive()?;
+    let from = vars.get(&derive.from)?;
     Some(derive.pattern.replace("{}", from))
 }
 
@@ -400,24 +400,27 @@ pub fn render_placeholders(stack: &Stack, profile: &Profile) -> Vec<Finding> {
 // ── 3. 域名 ────────────────────────────────────────────────────────────────
 
 /// 每个域名都必须由现场给出（或按 profile 的派生规则得到），不能停在默认占位值。
-pub fn domain_configured(vars: &Vars, profile: &Profile) -> Vec<Finding> {
+/// 域名不得停在占位值。
+///
+/// 清单来自 `sys/setting/schema.yml` 的 `domains`（与 `dns.face` / `tls.san_covers_domain`
+/// 同一份数据）。**空值不在这里报**：「这个域名必须由现场给」是 `values.site_required`
+/// 与 `relations` 的职责；这里只回答「已经填了，但填的是不是示例值」。
+pub fn domain_configured(vars: &Vars, domains: &[crate::schema::DomainEntry]) -> Vec<Finding> {
     const CODE: &str = "domain.configured";
-    if !vars.ok() || profile.domains.is_empty() {
+    if !vars.ok() || domains.is_empty() {
         return Vec::new();
     }
 
     let mut problems = Vec::new();
     let mut values = Vec::new();
-    for spec in profile.domains {
-        let value = domain_value(vars, spec);
-        match value.as_deref() {
-            None => problems.push(format!("{} 为空（且无法派生）", spec.var)),
-            Some(value) if is_placeholder(value) => {
-                problems.push(format!("{} 还是占位值 `{value}`", spec.var));
-            }
-            Some(_) => {}
+    for entry in domains {
+        let value = domain_value(vars, entry);
+        if let Some(value) = value.as_deref()
+            && is_placeholder(value)
+        {
+            problems.push(format!("{} 还是占位值 `{value}`", entry.label()));
         }
-        values.push(format!("{}={}", spec.var, value.unwrap_or_default()));
+        values.push(format!("{}={}", entry.var(), value.unwrap_or_default()));
     }
 
     if problems.is_empty() {
@@ -833,7 +836,12 @@ pub fn clean_mount_value(value: &str) -> String {
 /// 1. 主配置里**不能**再出现 `public_url`（两份配置叶子键重复会让组件拒启）；
 /// 2. `.env` 里的值必须与当前域名 / 端口一致 —— 改了域名但 `.env` 不跟着改
 ///    （localize 永不覆盖现场值），客户端会继续连旧地址，且长期没人发现。
-pub fn public_url(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding> {
+pub fn public_url(
+    stack: &Stack,
+    vars: &Vars,
+    profile: &Profile,
+    domains: &[crate::schema::DomainEntry],
+) -> Vec<Finding> {
     const CODE: &str = "layout.public_url";
     let Some(spec) = profile.public_url.as_ref() else {
         return Vec::new();
@@ -907,7 +915,7 @@ pub fn public_url(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding>
                 spec.env, spec.env_var
             )),
             Some(value) => {
-                if let Some(expected) = expected_public_url(vars, profile, spec)
+                if let Some(expected) = expected_public_url(vars, domains, spec)
                     && normalize_url(&value) != normalize_url(&expected)
                 {
                     soft_problems.push(format!(
@@ -963,13 +971,10 @@ pub fn public_url(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding>
 
 pub fn expected_public_url(
     vars: &Vars,
-    profile: &Profile,
+    domains: &[crate::schema::DomainEntry],
     spec: &crate::profile::PublicUrlSpec,
 ) -> Option<String> {
-    let host_spec = profile
-        .domains
-        .iter()
-        .find(|domain| domain.var == spec.host_var)?;
+    let host_spec = domains.iter().find(|entry| entry.var() == spec.host_var)?;
     let host = domain_value(vars, host_spec)?;
     if host.trim().is_empty() {
         return None;

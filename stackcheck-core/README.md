@@ -43,15 +43,19 @@ parsing and their own `diagnose`.
 | Runtime surface | `port.available`, `image.reachable` |
 
 All checks are driven by a [`profile::Profile`](https://docs.rs/wist-stackcheck-core/latest/wist_stackcheck_core/profile/struct.Profile.html):
-render pairs, secret files, identity files, mount specs, domains and `public_url`
-are **data**, not hard-coded paths. A new stack only supplies a profile + its own
-stack-specific checks.
+render pairs, secret files, identity files, mount specs and `public_url` are **data**, not
+hard-coded paths. A new stack only supplies a profile + its own stack-specific checks.
+
+The **domain list is not part of the profile** — it lives in the stack's
+`sys/setting/schema.yml` (`domains`), together with the other variable-contract data, so
+`domain.configured`, `tls.san_covers_domain` and `dns.face` all read one copy. Entries are
+either a plain variable name or `{ var, label?, derive?, san? }`.
 
 ## Install
 
 ```toml
 [dependencies]
-wist-stackcheck-core = "0.1"
+wist-stackcheck-core = "0.2"
 ```
 
 - **MSRV:** Rust 1.88
@@ -70,7 +74,6 @@ static PROFILE: Profile = Profile {
     render_pairs: &[],
     placeholder_files: &[],
     placeholder_patterns: PLACEHOLDER_PATTERNS,
-    domains: &[],
     secret_files: &[],
     private_key_roots: &["identity"],
     identity_files: &[],

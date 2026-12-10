@@ -31,6 +31,100 @@ pub struct Face {
     pub port: String,
 }
 
+/// 契约里声明的一个对外域名。
+///
+/// 两种写法都收（老栈不必改）：
+///
+/// ```yaml
+/// domains: [WEB_DOMAIN, CENTER_API_DOMAIN]          # 只要变量名
+/// domains:
+///   - { label: 网关面, var: API_DOMAIN, derive: { from: WEB_DOMAIN, pattern: "api.{}" } }
+///   - { label: 开放面, var: OPEN_DOMAIN, san: false }  # 可走 NAT，不要求进叶证书
+/// ```
+#[derive(Debug, Clone)]
+pub enum DomainEntry {
+    Var(String),
+    Spec(Domain),
+}
+
+impl<'de> Deserialize<'de> for DomainEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        // 不用 `untagged` 派生：它的报错只有「did not match any variant」，
+        // 对「键名拼错」毫无帮助 —— 而拼错静默吃掉规则正是这套契约要防的事。
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        match &value {
+            serde_yaml::Value::String(var) => Ok(DomainEntry::Var(var.clone())),
+            serde_yaml::Value::Mapping(_) => serde_yaml::from_value::<Domain>(value)
+                .map(DomainEntry::Spec)
+                .map_err(|err| D::Error::custom(format!("domains 条目：{err}"))),
+            _ => Err(D::Error::custom(
+                "domains 条目要么是变量名（字符串），要么是 { var, label?, derive?, san? } 形式的映射",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Domain {
+    pub var: String,
+    /// 人读的名字（输出里用）；缺省 = 变量名。
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 变量为空时的派生规则。
+    #[serde(default)]
+    pub derive: Option<Derive>,
+    /// 必须出现在叶证书 SAN 里（默认 `true`）。
+    /// 对外地址允许指向 NAT / 负载均衡的域名（如开放面）写 `false`。
+    #[serde(default = "yes")]
+    pub san: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Derive {
+    pub from: String,
+    /// `{}` 会替换成 `from` 的值。
+    pub pattern: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl DomainEntry {
+    pub fn var(&self) -> &str {
+        match self {
+            DomainEntry::Var(var) => var,
+            DomainEntry::Spec(spec) => &spec.var,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            DomainEntry::Var(var) => var,
+            DomainEntry::Spec(spec) => spec.label.as_deref().unwrap_or(&spec.var),
+        }
+    }
+
+    pub fn derive(&self) -> Option<&Derive> {
+        match self {
+            DomainEntry::Var(_) => None,
+            DomainEntry::Spec(spec) => spec.derive.as_ref(),
+        }
+    }
+
+    /// 是否必须由叶证书 SAN 覆盖（默认 `true`）。
+    pub fn san(&self) -> bool {
+        match self {
+            DomainEntry::Var(_) => true,
+            DomainEntry::Spec(spec) => spec.san,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
@@ -47,8 +141,11 @@ pub struct Schema {
     #[serde(default)]
     pub faces: Vec<Face>,
     /// 对外域名（解析不到 = 对端连不上）。
+    ///
+    /// **域名清单只在这里写一份** —— 端口冲突看 `faces`，SAN 覆盖与占位值看这里，
+    /// 别在 `StackProfile` 的 Rust 常量里再抄一遍（两份必然分叉）。
     #[serde(default)]
-    pub domains: Vec<String>,
+    pub domains: Vec<DomainEntry>,
     /// cred 接入材料（`cred_role_any` 谓词读它）；没有 cred 的栈不写。
     #[serde(default)]
     pub cred_toml: Option<String>,
@@ -108,6 +205,13 @@ pub struct Require {
     pub cred_role_any: Vec<String>,
 }
 
+impl Schema {
+    /// 必须进叶证书 SAN 的域名。
+    pub fn san_domains(&self) -> impl Iterator<Item = &DomainEntry> {
+        self.domains.iter().filter(|entry| entry.san())
+    }
+}
+
 pub fn load(stack: &Stack) -> Result<Schema, String> {
     let path = stack.at(SCHEMA);
     let text =
@@ -122,4 +226,52 @@ pub fn load(stack: &Stack) -> Result<Schema, String> {
         ));
     }
     Ok(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> Schema {
+        serde_yaml::from_str(yaml).expect("schema 应当能解析")
+    }
+
+    #[test]
+    fn domains_accept_both_plain_and_structured_forms() {
+        let schema = parse("version: 1\ndomains: [WEB_DOMAIN, CENTER_API_DOMAIN]\nfaces: []\n");
+        assert_eq!(schema.domains.len(), 2);
+        assert_eq!(schema.domains[0].var(), "WEB_DOMAIN");
+        assert!(schema.domains[0].san());
+        assert!(schema.domains[0].derive().is_none());
+
+        let schema = parse(
+            "\
+version: 1
+faces: []
+domains:
+  - { label: 网关面, var: API_DOMAIN, derive: { from: WEB_DOMAIN, pattern: 'api.{}' } }
+  - { label: 开放面, var: OPEN_DOMAIN, san: false }
+  - GIT_PROXY_DOMAIN
+",
+        );
+        assert_eq!(schema.domains[0].label(), "网关面");
+        let derive = schema.domains[0].derive().expect("derive 应当解析出来");
+        assert_eq!(derive.from, "WEB_DOMAIN");
+        assert_eq!(derive.pattern, "api.{}");
+        assert!(!schema.domains[1].san());
+        assert_eq!(schema.domains[2].var(), "GIT_PROXY_DOMAIN");
+
+        let san: Vec<&str> = schema.san_domains().map(|entry| entry.var()).collect();
+        assert_eq!(san, ["API_DOMAIN", "GIT_PROXY_DOMAIN"]);
+    }
+
+    #[test]
+    fn typo_in_domain_spec_is_rejected_not_ignored() {
+        // `sannd` 拼错必须报错：静默当成默认 `san: true` 等于规则被吃掉。
+        let err = serde_yaml::from_str::<Schema>(
+            "version: 1\nfaces: []\ndomains:\n  - { var: A_DOMAIN, sannd: false }\n",
+        )
+        .expect_err("拼错的字段必须拒");
+        assert!(err.to_string().contains("sannd") || err.to_string().contains("unknown"));
+    }
 }

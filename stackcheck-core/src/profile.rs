@@ -55,19 +55,6 @@ pub struct MountSpec {
     pub kind: MountKind,
 }
 
-/// 一个必须由现场给出（或可派生）的域名变量。
-pub struct DomainSpec {
-    pub var: &'static str,
-    /// 为空时的派生规则，例如 `api.<WEB_DOMAIN>`。
-    pub derive: Option<DeriveSpec>,
-}
-
-pub struct DeriveSpec {
-    pub from: &'static str,
-    /// `{}` 会替换成 `from` 的值。
-    pub pattern: &'static str,
-}
-
 /// 现场态 `public_url`：声明（只写 `${VAR}`）、值（`.env`）、主配置（不得重复定义）。
 pub struct PublicUrlSpec {
     pub main_config: &'static str,
@@ -86,7 +73,8 @@ pub struct Profile {
     pub render_pairs: &'static [RenderPair],
     pub placeholder_files: &'static [&'static str],
     pub placeholder_patterns: &'static [&'static str],
-    pub domains: &'static [DomainSpec],
+    // 域名清单**不在这里**：它属于 `sys/setting/schema.yml` 的 `domains`（见 `crate::schema`），
+    // 否则「哪些域名要进 SAN、谁会派生」会同时存在两份，必然分叉。
     pub secret_files: &'static [SecretFile],
     pub private_key_roots: &'static [&'static str],
     pub identity_files: &'static [IdentityFile],

@@ -374,8 +374,11 @@ fn schema_refs(schema: &Schema, merged: &BTreeMap<String, String>) -> Finding {
         }
         check(&face.port, "faces");
     }
-    for var in &schema.domains {
-        check(var, "domains");
+    for entry in &schema.domains {
+        check(entry.var(), "domains");
+        if let Some(derive) = entry.derive() {
+            check(&derive.from, "domains.derive");
+        }
     }
     for relation in &schema.relations {
         check(&relation.when.var, &relation.id);

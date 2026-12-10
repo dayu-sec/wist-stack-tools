@@ -25,6 +25,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `Profile` is unchanged, but stacks now also ship `sys/setting/schema.yml`; `port.unique` /
   `dns.face` read their faces and domains from it.
 
+### Removed
+
+- **`Profile::domains` is gone** — the domain list lives in `sys/setting/schema.yml` only. Keeping
+  a second copy in Rust had already diverged: a stack added its Git Proxy domain to the leaf
+  certificate's SAN while the profile still listed two domains, so `tls.san_covers_domain` could
+  not see it. Schema entries accept a plain variable name or `{ var, label?, derive?, san? }`;
+  `derive` replaces the Rust-only `api.{web}` rule, and `san: false` marks a domain that may point
+  at NAT / a different name (checked for DNS resolution only).
+- `domain_configured` / `tls_certificate` / `public_url` / `expected_public_url` now take the
+  schema domains instead of a `Profile`.
+
 ## [0.1.5] - 2026-11-05
 
 ### Fixed
