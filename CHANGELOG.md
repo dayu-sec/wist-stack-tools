@@ -4,6 +4,34 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-10
+
+**compose 解析的四个“静默跳过”：长语法字段顺序、行尾注释、服务名引号、`user:` 语义。**
+
+### Fixed
+
+- **长语法字段顺序不固定时会丢掉整条挂载**。`compose_bind_mounts` 只在 `- type:` 开头时才
+  开新条目，`- source: ./a` 开头的写法（YAML 完全合法）被整条忽略 —— 于是
+  `layout.bind_source_type` 看不见它，`prereq.container_gid` 还会把该服务当成「没有 bind 挂载」
+  而跳过 gid 检查。`source:` / `target:` / `type:` 任一开头都视为条目起始。
+- **行尾注释使整块服务被跳过**。`  center:   # 主服务` 不以 `:` 结尾 → 不被识别为服务，
+  它的 `user:` 与 `volumes:` 全都不判；`user: "999:999"  # 说明` 还会被归成 “非数字 user” 的
+  假告警。新增 `strip_trailing_comment`，服务名与 `user:` 都会先剥注释。
+- **带引号的服务名把引号带进输出**（`"center"`）；现在统一去引号。
+- **`user: "1000"`（只有 uid）被报成 “非数字 `user:`”**。它确实是数字，只是 docker 语义下
+  gid 取镜像里该用户的主组 —— 推不出来。标题改为「有服务的 `user:` 推不出 gid」，
+  原值仍带在 detail 里。`user: "0:0"`（显式数字 root）仍按 root 跳过。
+
+### Added
+
+- **两个消费者的一致性测试**：`prereq.container_gid` 用 `body_has_bind`、
+  `layout.bind_source_type` 用 `compose_bind_mounts`，两条独立路径必须对同一份 compose 给出
+  同一个「有没有 bind 挂载」的结论（覆盖短语法 / 内联数组 / 长语法两种字段顺序 / 只有命名卷）。
+- 13 个新测试（96 → 109）：`/proc/self/status` 解析（egid 并入、排序去重、缺 Uid 不瞎猜）、
+  `compose_container_gids` 的三种跳过（命名卷 / root / 名字）、`container_gid_findings` 三态、
+  `volume_entry_is_bind` 的路径形状、长语法 `source:` 前置回归、行尾注释回归、顶层 `volumes:`
+  不当作服务、服务名去引号。
+
 ## [0.3.1] - 2026-12-10
 
 **上提最后一批评据：容器 gid 与 bind 源类型。**

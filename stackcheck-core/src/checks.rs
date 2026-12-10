@@ -2153,12 +2153,7 @@ pub fn container_gid_findings(
     // `user:` 是用户名时无法推导 gid：不阻断，但要说清楚为什么没法判。
     if !unnamed.is_empty() {
         out.push(
-            Finding::warn(
-                code,
-                "有服务用非数字 `user:`，无法推导宿主属组",
-                unnamed.join("；"),
-            )
-            .with_hint(
+            Finding::warn(code, "有服务的 `user:` 推不出 gid", unnamed.join("；")).with_hint(
                 "写成 `user: \"<uid>:<gid>\"`，或在 `sys-prj.yml: perms.services.<name>` \
                  声明 uid/gid（gops 会按它对齐）",
             ),
@@ -2227,6 +2222,15 @@ pub fn compose_container_gids(compose: &str) -> (BTreeMap<u32, Vec<String>>, Vec
     (required, unnamed)
 }
 
+/// 去掉行尾注释（`  # ...`）。compose 里给服务名 / `user:` 加注释很常见，
+/// 不剥的话「服务名不以 `:` 结尾」会被当成不是服务 → 整块静默跳过。
+pub fn strip_trailing_comment(line: &str) -> &str {
+    match line.find(" #") {
+        Some(index) => line[..index].trim_end(),
+        None => line.trim_end(),
+    }
+}
+
 /// 切出 `services:` 下每个服务名及其块内行。
 pub fn compose_services<'a>(compose: &'a str) -> Vec<(String, Vec<&'a str>)> {
     let mut out: Vec<(String, Vec<&'a str>)> = Vec::new();
@@ -2250,16 +2254,23 @@ pub fn compose_services<'a>(compose: &'a str) -> Vec<(String, Vec<&'a str>)> {
         if indent <= services_indent {
             break; // 离开 services 块
         }
+        let named = strip_trailing_comment(trimmed);
         match service_indent {
             None => {
-                if trimmed.ends_with(':') {
+                if named.ends_with(':') {
                     service_indent = Some(indent);
-                    out.push((trimmed.trim_end_matches(':').to_string(), Vec::new()));
+                    out.push((
+                        unquote_str(named.trim_end_matches(':')).to_string(),
+                        Vec::new(),
+                    ));
                 }
             }
             Some(base) if indent == base => {
-                if trimmed.ends_with(':') {
-                    out.push((trimmed.trim_end_matches(':').to_string(), Vec::new()));
+                if named.ends_with(':') {
+                    out.push((
+                        unquote_str(named.trim_end_matches(':')).to_string(),
+                        Vec::new(),
+                    ));
                 }
             }
             Some(base) if indent > base => {
@@ -2277,7 +2288,11 @@ pub fn compose_services<'a>(compose: &'a str) -> Vec<(String, Vec<&'a str>)> {
 pub fn body_user(lines: &[&str]) -> Option<String> {
     lines.iter().find_map(|line| {
         let rest = line.trim().strip_prefix("user:")?;
-        let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        let value = strip_trailing_comment(rest)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
         (!value.is_empty()).then(|| value.to_string())
     })
 }
@@ -2337,11 +2352,20 @@ pub fn volume_entry_is_bind(entry: &str) -> bool {
     let entry = entry.trim().trim_start_matches('-').trim();
     // 长语法：`type: bind`
     if let Some(rest) = entry.strip_prefix("type:") {
-        return rest.trim().trim_matches('"').trim_matches('\'') == "bind";
+        return unquote_str(rest) == "bind";
     }
-    let entry = entry.trim_matches('"').trim_matches('\'');
-    let source = entry.split(':').next().unwrap_or_default();
-    // bind 的 source 是路径（相对 / 绝对 / 家目录 / 以变量给出）；命名卷是裸名字。
+    // 长语法的 `source:` 行（YAML 不要求字段顺序，`source` 可能排在 `type` 前）：
+    // 看它**是不是个路径**就行 —— 命名卷是裸名字。
+    if let Some(rest) = entry.strip_prefix("source:") {
+        return path_like_source(unquote_str(rest));
+    }
+    let entry = unquote_str(entry);
+    path_like_source(entry.split(':').next().unwrap_or_default())
+}
+
+/// bind 的 source 是路径（相对 / 绝对 / 家目录 / 以变量给出）；命名卷是裸名字。
+fn path_like_source(source: &str) -> bool {
+    let source = source.trim();
     source.starts_with('.')
         || source.starts_with('/')
         || source.starts_with('~')
@@ -2450,6 +2474,17 @@ pub fn compose_bind_mounts(compose: &str) -> Vec<(String, String, String)> {
         }
     }
 
+    /// 把 `key: value` 写进正在收集的长语法条目（不认识的键忽略）。
+    fn set_long(entry: &mut Entry, key: &str, value: &str) {
+        let value = unquote_str(value).to_string();
+        match key {
+            "type" => entry.kind = Some(value),
+            "source" => entry.source = Some(value),
+            "target" => entry.target = Some(value),
+            _ => {}
+        }
+    }
+
     let mut out = Vec::new();
 
     for (service, body) in compose_services(compose) {
@@ -2488,25 +2523,27 @@ pub fn compose_bind_mounts(compose: &str) -> Vec<(String, String, String)> {
             if let Some(rest) = trimmed.strip_prefix('-') {
                 push_entry(&mut out, &service, current.take());
                 let rest = rest.trim();
-                if let Some(kind) = rest.strip_prefix("type:") {
-                    current = Some(Entry {
-                        kind: Some(unquote_str(kind).to_string()),
-                        ..Entry::default()
-                    });
+                // 长语法的首行可能不是 `type:`（YAML 不要求字段顺序）：
+                // `- source: ./x` / `- target: /y` 也要当成条目开头，
+                // 否则整条挂载会被当成短语法而**静默丢掉**。
+                let (key, value) = match rest.split_once(':') {
+                    Some((key, value)) => (key.trim(), value),
+                    None => ("", ""),
+                };
+                if matches!(key, "type" | "source" | "target") {
+                    let mut entry = Entry::default();
+                    set_long(&mut entry, key, value);
+                    current = Some(entry);
                 } else if let Some((source, target)) = short_mount(rest) {
                     out.push((service.clone(), source, target));
                 }
                 continue;
             }
 
-            if let Some(entry) = current.as_mut() {
-                if let Some(value) = trimmed.strip_prefix("source:") {
-                    entry.source = Some(unquote_str(value).to_string());
-                } else if let Some(value) = trimmed.strip_prefix("target:") {
-                    entry.target = Some(unquote_str(value).to_string());
-                } else if let Some(value) = trimmed.strip_prefix("type:") {
-                    entry.kind = Some(unquote_str(value).to_string());
-                }
+            if let Some(entry) = current.as_mut()
+                && let Some((key, value)) = trimmed.split_once(':')
+            {
+                set_long(entry, key.trim(), value);
             }
         }
 
@@ -2545,61 +2582,285 @@ pub fn unquote_str(value: &str) -> &str {
     value.trim_matches('"').trim_matches('\'').trim()
 }
 
-// ── 容器 gid / 挂载源类型（从 gateway 上提） ──────────────────────
-
-#[test]
-fn compose_services_splits_blocks_and_ignores_indented_keys() {
-    let compose = "\nservices:\n  gwlinkd:\n    image: x\n    user: \"999:999\"\n    volumes:\n      - ./a:/b\n  web:\n    image: y\n";
-    let services = compose_services(compose);
-    assert_eq!(services.len(), 2);
-    assert_eq!(services[0].0, "gwlinkd");
-    assert!(
-        services[0].1.iter().any(|line| line.contains("user:")),
-        "{:?}",
-        services[0].1
-    );
-    assert!(
-        !services[0]
-            .1
-            .iter()
-            .any(|line| line.trim_start().starts_with("web:")),
-        "{:?}",
-        services[0].1
-    );
-}
-
-#[test]
-fn target_that_looks_like_a_file_is_recognized() {
-    assert!(target_looks_like_file("/data/control-center.pem"));
-    assert!(target_looks_like_file("/etc/nginx/nginx.conf"));
-    assert!(!target_looks_like_file("/data/packages"));
-    assert!(!target_looks_like_file("/data/packages/"));
-    assert!(!target_looks_like_file("/data/.."));
-}
-
-#[test]
-fn bind_source_type_flags_a_directory_where_a_file_is_expected() {
-    let dir = std::env::temp_dir().join(format!("wist-core-bind-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("sys")).expect("mkdir");
-    std::fs::create_dir_all(dir.join("identity/gwlinkd/control-center.pem")).expect("mkdir");
-    std::fs::write(
-            dir.join("sys/docker-compose.yml"),
-            "services:\n  gwlinkd:\n    volumes:\n      - ./identity/gwlinkd/control-center.pem:/data/control-center.pem\n",
-        )
-        .expect("write");
-    let finding = bind_source_type(&Stack::new(&dir));
-    assert_eq!(finding[0].status, crate::Status::Fail, "{finding:#?}");
-    assert!(
-        finding[0].detail.contains("control-center.pem"),
-        "{finding:#?}"
-    );
-}
-
 // ── 测试 ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    // ── 容器 gid / compose 解析（从 gateway 上提，现在 core 负责） ──────
+
+    #[test]
+    fn quoted_service_names_are_reported_without_quotes() {
+        let compose =
+            "\nservices:\n  \"center\":\n    user: \"999:999\"\n    volumes:\n      - ./x:/y\n";
+        let (required, _) = compose_container_gids(compose);
+        assert_eq!(
+            required.get(&999).map(Vec::as_slice),
+            Some(&["center".to_string()][..]),
+            "服务名不该带引号：{required:?}"
+        );
+    }
+
+    #[test]
+    fn services_block_stops_at_the_next_top_level_key() {
+        // `services:` 之后的顶层 `volumes:`（命名卷声明）不能被当成服务。
+        let compose = "\nservices:\n  a:\n    user: \"999:999\"\n    volumes:\n      - ./x:/y\n\nvolumes:\n  metrics_data:\n    driver: local\n";
+        let services = compose_services(compose);
+        assert_eq!(services.len(), 1, "{services:?}");
+        assert_eq!(services[0].0, "a");
+    }
+
+    #[test]
+    fn body_has_bind_agrees_with_compose_bind_mounts() {
+        // 两个消费者（`prereq.container_gid` 用前者、`layout.bind_source_type` 用后者）
+        // 对同一份 compose 必须给出同一个“有没有 bind 挂载”的结论。
+        let cases = [
+            ("short", "      - ./x:/y\n"),
+            ("inline", "      - \"./x:/y\"\n"),
+            (
+                "long-type-first",
+                "      - type: bind\n        source: ./x\n        target: /y\n",
+            ),
+            (
+                "long-source-first",
+                "      - source: ./x\n        target: /y\n        type: bind\n",
+            ),
+            ("named-volume-only", "      - data:/y\n"),
+        ];
+        for (name, volumes) in cases {
+            let compose =
+                format!("services:\n  a:\n    user: \"999:999\"\n    volumes:\n{volumes}");
+            let services = compose_services(&compose);
+            let body = &services[0].1;
+            let by_body = body_has_bind(body);
+            let by_mounts = !compose_bind_mounts(&compose).is_empty();
+            assert_eq!(by_body, by_mounts, "{name}：两个消费者结论不一致");
+            // 只有命名卷时两边都应为假。
+            if name == "named-volume-only" {
+                assert!(!by_body, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn uid_only_user_is_underivable_but_still_named_in_the_detail() {
+        // `user: "1000"` 是数字，但推不出 gid（docker 的语义是“镜像里该用户的主组”）：
+        // 不能报成“非数字”，要把实际值带进 detail 供人判断。
+        let compose = "\nservices:\n  a:\n    user: \"1000\"\n    volumes:\n      - ./x:/y\n";
+        let (required, unnamed) = compose_container_gids(compose);
+        assert!(required.is_empty(), "{required:?}");
+        assert_eq!(unnamed.len(), 1, "{unnamed:?}");
+        assert!(unnamed[0].contains("1000"), "{unnamed:?}");
+
+        let warn = container_gid_findings("c", &required, &unnamed, &ident(1000, &[1000]));
+        let finding = warn
+            .iter()
+            .find(|f| f.status == crate::Status::Warn)
+            .expect("应当有一条 WARN");
+        assert!(finding.title.contains("推不出"), "{finding:#?}");
+        assert!(!finding.title.contains("非数字"), "{finding:#?}");
+    }
+
+    #[test]
+    fn compose_service_names_survive_a_trailing_comment() {
+        // `  center:   # 主服务` 以前不算服务名 → 整块的 bind 挂载与 user 都被静默跳过。
+        let compose = "\nservices:\n  center:   # 主服务\n    user: \"999:999\"   # 容器里跑 999\n    volumes:\n      - ./state:/state\n";
+        let (required, unnamed) = compose_container_gids(compose);
+        assert_eq!(
+            required.get(&999).map(Vec::as_slice),
+            Some(&["center".to_string()][..]),
+            "{required:?}"
+        );
+        assert!(
+            unnamed.is_empty(),
+            "行尾注释不该让 user 变成“非数字”：{unnamed:?}"
+        );
+        assert_eq!(compose_bind_mounts(compose).len(), 1);
+    }
+
+    fn ident(uid: u32, groups: &[u32]) -> ProcessIdentity {
+        ProcessIdentity {
+            uid,
+            groups: groups.to_vec(),
+        }
+    }
+
+    #[test]
+    fn parse_process_identity_merges_the_primary_group() {
+        let status =
+            "Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t27\t27\t27\t27\nGroups:\t999 1001\n";
+        let identity = parse_process_identity(status).expect("应当解析出来");
+        assert_eq!(identity.uid, 1000);
+        // `Groups:` 只有补充组：主组（egid）要补上，且排序去重。
+        assert_eq!(identity.groups, vec![27, 999, 1001]);
+    }
+
+    #[test]
+    fn parse_process_identity_without_a_uid_line_is_none() {
+        assert!(parse_process_identity("Name:\tbash\nGid:\t27\t27\t27\t27\n").is_none());
+        // 有 Uid 但字段不够：也不能瞎猜。
+        assert!(parse_process_identity("Uid:\t1000\n").is_none());
+    }
+
+    #[test]
+    fn compose_container_gids_only_counts_bind_services_with_a_numeric_user() {
+        let compose = "\nservices:\n  a:\n    user: \"999:999\"\n    volumes:\n      - ./x:/y\n  b:\n    user: \"999:999\"\n    volumes:\n      - data:/storage\n  c:\n    volumes:\n      - ./x:/y\n  d:\n    user: node\n    volumes:\n      - ./x:/y\n";
+        let (required, unnamed) = compose_container_gids(compose);
+        // b 只有命名卷（不参与宿主属组对齐）；c 无 `user:` = root；d 的名字推不出 gid。
+        assert_eq!(
+            required.get(&999).map(Vec::as_slice),
+            Some(&["a".to_string()][..])
+        );
+        assert_eq!(required.len(), 1);
+        assert_eq!(unnamed.len(), 1);
+        assert!(unnamed[0].contains('d'), "{unnamed:?}");
+        assert!(unnamed[0].contains("node"), "{unnamed:?}");
+    }
+
+    #[test]
+    fn container_gid_findings_block_only_when_a_group_is_missing() {
+        let mut required = BTreeMap::new();
+        required.insert(999u32, vec!["a".to_string()]);
+
+        let ok = container_gid_findings("c", &required, &[], &ident(1000, &[999]));
+        assert_eq!(ok[0].status, crate::Status::Ok, "{ok:#?}");
+
+        let bad = container_gid_findings("c", &required, &[], &ident(1000, &[27]));
+        assert_eq!(bad[0].status, crate::Status::Fail, "{bad:#?}");
+        assert!(bad[0].blocking);
+        assert!(bad[0].detail.contains("999"), "{bad:#?}");
+        assert!(bad[0].hint.contains("usermod"), "{bad:#?}");
+
+        // root 能 chgrp 到任意 gid：不判成员关系。
+        let root = container_gid_findings("c", &required, &[], &ident(0, &[]));
+        assert_eq!(root[0].status, crate::Status::Ok, "{root:#?}");
+        assert!(root[0].title.contains("root"), "{root:#?}");
+
+        // 推不出 gid 的服务：WARN，不阻断。
+        let warn = container_gid_findings(
+            "c",
+            &required,
+            &["d（user: node）".to_string()],
+            &ident(1000, &[999]),
+        );
+        assert!(
+            warn.iter()
+                .any(|f| f.status == crate::Status::Warn && !f.blocking),
+            "{warn:#?}"
+        );
+    }
+
+    #[test]
+    fn volume_entry_is_bind_recognizes_the_two_source_shapes() {
+        assert!(volume_entry_is_bind("- ./configs:/data"));
+        assert!(volume_entry_is_bind("${PACKAGE_DIR}:/packages"));
+        assert!(volume_entry_is_bind("~/backup:/backup"));
+        assert!(volume_entry_is_bind("- type: bind"));
+        // 长语法的 `source:` 行（字段顺序不固定时可能出现在首行）。
+        assert!(volume_entry_is_bind("- source: ./configs"));
+        assert!(!volume_entry_is_bind("source: metrics_data"));
+        assert!(!volume_entry_is_bind("metrics_data:/storage"));
+        assert!(!volume_entry_is_bind("type: volume"));
+    }
+
+    #[test]
+    fn compose_bind_mounts_reads_long_syntax_with_source_first() {
+        // YAML 不要求字段顺序：`source` 排在 `type` 前面的写法以前会被整条丢掉。
+        let compose = "\nservices:\n  a:\n    volumes:\n      - source: ./a\n        target: /data/a\n        type: bind\n        read_only: true\n";
+        let mounts = compose_bind_mounts(compose);
+        assert_eq!(
+            mounts,
+            vec![("a".to_string(), "./a".to_string(), "/data/a".to_string())]
+        );
+    }
+
+    #[test]
+    fn compose_bind_mounts_handles_short_and_inline_forms_and_skips_named_volumes() {
+        let compose = "\nservices:\n  a:\n    volumes:\n      - ./a:/data/a:ro\n      - data:/storage\n  b:\n    volumes: [\"./c:/data/c\", \"data2:/x\"]\n";
+        let mounts = compose_bind_mounts(compose);
+        assert_eq!(mounts.len(), 2, "{mounts:?}");
+        assert!(
+            mounts
+                .iter()
+                .any(|(s, src, dst)| s == "a" && src == "./a" && dst == "/data/a"),
+            "{mounts:?}"
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|(s, src, dst)| s == "b" && src == "./c" && dst == "/data/c"),
+            "{mounts:?}"
+        );
+    }
+
+    #[test]
+    fn bind_source_type_ignores_variable_and_missing_sources() {
+        let dir = std::env::temp_dir().join(format!("wist-core-bind-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys")).expect("mkdir");
+        std::fs::write(
+            dir.join("sys/docker-compose.yml"),
+            "services:\n  a:\n    volumes:\n      - ${PACKAGE_DIR}:/data/x.pem\n      - ./missing/x.pem:/data/y.pem\n",
+        )
+        .expect("write");
+        let finding = bind_source_type(&Stack::new(&dir));
+        assert_eq!(finding[0].status, crate::Status::Ok, "{finding:#?}");
+        assert!(
+            finding[0].detail.contains('0'),
+            "变量源与缺失源都不该计入：{finding:#?}"
+        );
+    }
+
+    // ── 容器 gid / 挂载源类型（从 gateway 上提） ──────────────────────
+
+    #[test]
+    fn compose_services_splits_blocks_and_ignores_indented_keys() {
+        let compose = "\nservices:\n  gwlinkd:\n    image: x\n    user: \"999:999\"\n    volumes:\n      - ./a:/b\n  web:\n    image: y\n";
+        let services = compose_services(compose);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].0, "gwlinkd");
+        assert!(
+            services[0].1.iter().any(|line| line.contains("user:")),
+            "{:?}",
+            services[0].1
+        );
+        assert!(
+            !services[0]
+                .1
+                .iter()
+                .any(|line| line.trim_start().starts_with("web:")),
+            "{:?}",
+            services[0].1
+        );
+    }
+
+    #[test]
+    fn target_that_looks_like_a_file_is_recognized() {
+        assert!(target_looks_like_file("/data/control-center.pem"));
+        assert!(target_looks_like_file("/etc/nginx/nginx.conf"));
+        assert!(!target_looks_like_file("/data/packages"));
+        assert!(!target_looks_like_file("/data/packages/"));
+        assert!(!target_looks_like_file("/data/.."));
+    }
+
+    #[test]
+    fn bind_source_type_flags_a_directory_where_a_file_is_expected() {
+        let dir = std::env::temp_dir().join(format!("wist-core-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("identity/gwlinkd/control-center.pem")).expect("mkdir");
+        std::fs::write(
+            dir.join("sys/docker-compose.yml"),
+            "services:\n  gwlinkd:\n    volumes:\n      - ./identity/gwlinkd/control-center.pem:/data/control-center.pem\n",
+        )
+        .expect("write");
+        let finding = bind_source_type(&Stack::new(&dir));
+        assert_eq!(finding[0].status, crate::Status::Fail, "{finding:#?}");
+        assert!(
+            finding[0].detail.contains("control-center.pem"),
+            "{finding:#?}"
+        );
+    }
+
     use super::*;
 
     /// 现场原样：docker 把 3102 / 3103 折叠成区间。
