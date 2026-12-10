@@ -31,26 +31,37 @@ const SECRET_PREFIX: &str = "SEC_";
 /// 现场值文件：只有**运维显式设置**的键（注释掉的不算）。
 #[derive(Debug, Default, Clone)]
 pub struct SiteValues {
+    /// 实际读到的文件。
     pub paths: Vec<PathBuf>,
     pub entries: BTreeMap<String, String>,
+    /// `WIST_STACKCHECK_VALUES` 指定了、但**没读到**的路径。
+    ///
+    /// 单独记下来，否则「路径写错」会退化成「没找到现场值文件」—— 键名校验
+    /// 整组静默跳过，而这条判据存在的全部意义就是不让这种事静默。
+    pub unreadable: Option<String>,
 }
 
 impl SiteValues {
     /// 按约定顺序发现现场值文件；设了 `WIST_STACKCHECK_VALUES` 时**只看它**。
     pub fn load(stack: &Stack) -> Self {
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut unreadable = None;
         if let Ok(explicit) = std::env::var(VALUES_ENV) {
             let explicit = explicit.trim();
             if !explicit.is_empty() {
                 let path = PathBuf::from(explicit);
                 if path.is_dir() {
-                    paths.extend(glob_dir(&path));
+                    let found = glob_dir(&path);
+                    if found.is_empty() {
+                        unreadable = Some(format!("{explicit}（目录里没有 */sys_value.yml）"));
+                    }
+                    paths.extend(found);
                 } else {
                     paths.push(path);
                 }
             }
         }
-        if paths.is_empty() {
+        if paths.is_empty() && unreadable.is_none() {
             paths.extend(glob_dir(&stack.at("values")));
             if let Some(parent) = stack.root.parent() {
                 paths.extend(glob_dir(&parent.join("values")));
@@ -59,14 +70,22 @@ impl SiteValues {
         let mut entries = BTreeMap::new();
         let mut used = Vec::new();
         for path in paths {
-            if let Ok(text) = fs::read_to_string(&path) {
-                entries.extend(parse_sys_value(&text));
-                used.push(path);
+            match fs::read_to_string(&path) {
+                Ok(text) => {
+                    entries.extend(parse_sys_value(&text));
+                    used.push(path);
+                }
+                Err(err) => {
+                    if unreadable.is_none() {
+                        unreadable = Some(format!("{}（{err}）", path.display()));
+                    }
+                }
             }
         }
         Self {
             paths: used,
             entries,
+            unreadable,
         }
     }
 }
@@ -89,9 +108,19 @@ fn glob_dir(dir: &Path) -> Vec<PathBuf> {
 ///
 /// 只认「行首就是键」的形式：`# KEY: ...`（注释掉的模板项）不算设置 —— 这正是
 /// `values/sys_value.yml` 的约定，也是「没改」与「改成空」的区别所在。
+///
+/// **缩进行不算键**：契约就是这个文件只有顶层 `KEY: value`。之前对每行都 `trim()`，
+/// 结果把 `merged_vars.yml` 那种 `- name: X` + 缩进 `value: Y` 的尾巴
+/// 当成一个叫 `value` 的键（然后报 `values.unknown`）—— 缩进不是键名、是别人的子项。
 pub fn parse_sys_value(text: &str) -> BTreeMap<String, String> {
+    // 编辑器/脚本写出来的文件可能带 BOM：不过滤的话第一行会变成一个带 \u{feff}
+    // 的「键」，然后被字符集校验默默丢掉 —— 第一个键就静静消失了。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = BTreeMap::new();
     for line in text.lines() {
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
             continue;
@@ -166,11 +195,21 @@ pub fn group(stack: &Stack, vars: &Vars) -> Vec<Finding> {
     out.push(site_required(&schema, vars, &site));
     out.push(relations(stack, &schema, vars, &site));
     out.push(default_secrets(&schema, vars, &site));
-    out.push(exposure(vars, &site));
+    out.push(exposure(&schema, vars, &site));
     out
 }
 
 fn source(site: &SiteValues) -> Finding {
+    if let Some(unreadable) = &site.unreadable {
+        return Finding::fail(
+            "values.source",
+            "指定的现场值文件读不到",
+            unreadable.clone(),
+        )
+        .with_hint(format!(
+            "`{VALUES_ENV}` 是**覆盖**不是追加；路径写错时键名校验会整组失效，所以直接报错"
+        ));
+    }
     if site.paths.is_empty() {
         return Finding::warn(
             "values.source",
@@ -198,6 +237,10 @@ fn unknown(
 ) -> Finding {
     const CODE: &str = "values.unknown";
     if site.paths.is_empty() {
+        // 指定了但读不到：键名根本没法校验，不能报“跳过”了事（见 values.source）。
+        if site.unreadable.is_some() {
+            return Finding::warn(CODE, "现场值文件读不到，跳过键名校验", "见 values.source");
+        }
         return Finding::ok(CODE, "现场值文件不在，跳过", "见 values.source");
     }
     let Some(known) = merged else {
@@ -332,23 +375,36 @@ fn default_secrets(schema: &Schema, vars: &Vars, site: &SiteValues) -> Finding {
     .with_hint("在 `.wist/sec-value.yml` / values 里换成现场口令")
 }
 
-/// 暴露面：web 反代了 `/api` → 管理面 API 公网可达。
-fn exposure(vars: &Vars, site: &SiteValues) -> Finding {
+/// 暴露面：反代面绑到全部网卡 ⇒ 管理面 API 公网可达。
+///
+/// 「哪个变量是对外反代的绑定」是**栈的数据**（`schema.public_surface`），不在引擎里。
+fn exposure(schema: &Schema, vars: &Vars, site: &SiteValues) -> Finding {
     const CODE: &str = "exposure.public_surface";
-    let Some(bind) = effective(vars, site, "WEB_BIND_IP") else {
-        return Finding::ok(CODE, "web 未绑全部网卡", "");
+    let Some(surface) = schema.public_surface.as_ref() else {
+        return Finding::ok(
+            CODE,
+            "契约没有声明对外反代面，跳过",
+            "见 schema.yml 的 `public_surface`",
+        );
+    };
+    let Some(bind) = effective(vars, site, &surface.bind) else {
+        return Finding::ok(CODE, format!("{} 未设置", surface.label()), "");
     };
     if bind == "0.0.0.0" || bind == "::" || bind == "[::]" {
         return Finding::warn(
             CODE,
-            "Web 绑全部网卡：管理面 API 对公网可达",
+            format!("{} 绑全部网卡：管理面 API 对公网可达", surface.label()),
             format!(
-                "WEB_BIND_IP={bind} —— nginx 把 /api 反代到管理面（仍要 Bearer，但攻击面变大）"
+                "{}={bind} —— 反代把 /api 转到管理面（仍要 Bearer，但攻击面变大）",
+                surface.bind
             ),
         )
-        .with_hint("只给内网/白名单来源时把 WEB_BIND_IP 改成内网网卡，或在 nginx 上加 allow/deny");
+        .with_hint(format!(
+            "只给内网/白名单来源时把 {} 改成内网网卡，或在反代上加 allow/deny",
+            surface.bind
+        ));
     }
-    Finding::ok(CODE, format!("Web 绑定 {bind}"), "")
+    Finding::ok(CODE, format!("{} 绑定 {bind}", surface.label()), "")
 }
 
 // ── 机制自检 ──────────────────────────────────────────────────────────────
@@ -364,6 +420,9 @@ fn schema_refs(schema: &Schema, merged: &BTreeMap<String, String>) -> Finding {
     };
     for key in schema.site_required.keys() {
         check(key, "site_required");
+    }
+    if let Some(surface) = &schema.public_surface {
+        check(&surface.bind, "public_surface");
     }
     for key in schema.default_secret.keys() {
         check(key, "default_secret");
@@ -511,7 +570,10 @@ fn template_refs(text: &str) -> Vec<String> {
 // ── 工具 ──────────────────────────────────────────────────────────────────
 
 /// 生效值：现场值文件优先（改了还没 localize 也查得出来），否则 `.env`/默认值。
-fn effective<'a>(vars: &'a Vars, site: &'a SiteValues, key: &str) -> Option<&'a str> {
+///
+/// `net::port_unique` / `net::dns_faces` 也用这一个：同一份体检里不能一半看现场值、
+/// 一半看上一轮 `.env` —— 否则「改完 values 还没 localize」时两条判据会得出互相矛盾的结论。
+pub(crate) fn effective<'a>(vars: &'a Vars, site: &'a SiteValues, key: &str) -> Option<&'a str> {
     site.entries
         .get(key)
         .map(String::as_str)
@@ -613,6 +675,9 @@ fn cred_roles(stack: &Stack, path: &str) -> Option<Vec<String>> {
         if key.trim() != "roles" {
             continue;
         }
+        // TOML 允许行尾注释：`roles = ["admin"]  # 说明`。不去掉它，最后一个角色
+        // 会变成 `admin"]  # 说明` —— 于是 `cred_role_any` 永远判不成立。
+        let value = value.split('#').next().unwrap_or("");
         let mut roles = Vec::new();
         for part in value
             .trim()
@@ -651,6 +716,7 @@ relations:
       one_of_present: [CENTER_OPEN_DOMAIN, CENTER_OPEN_PUBLIC_URL]
       cred_role_any: [api, investigation:run]
 cred_toml: identity/center/cred/cred.toml
+public_surface: { bind: WEB_BIND_IP, label: Web }
 "#;
 
     fn tmp(name: &str) -> PathBuf {
@@ -866,5 +932,198 @@ system:
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), total, "重复 code：{codes:?}");
+    }
+
+    // ── 机制自检的边界 ────────────────────────────────────────────────
+
+    #[test]
+    fn schema_refs_flags_a_derive_source_missing_from_the_vars_table() {
+        // `domains` 的 `derive.from` 也是一个被引用的变量：改名后忘了改它，
+        // 派生就会静默失效（域名变空，然后什么都不报）。
+        let root = tmp("derive-ref");
+        fs::write(
+            root.join(SCHEMA),
+            "version: 1\ndomains:\n  - { var: API_DOMAIN, derive: { from: WEB_DOMAIN, pattern: 'api.{}' } }\n",
+        )
+        .expect("write schema");
+        fs::write(
+            root.join("sys/merged_vars.yml"),
+            "- name: API_DOMAIN\n  value: ''\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let findings = group(&stack, &vars_of(&[]));
+        let refs = find(&findings, "values.schema_refs");
+        assert_eq!(refs.status, crate::Status::Fail, "{refs:#?}");
+        assert!(refs.detail.contains("WEB_DOMAIN"), "{}", refs.detail);
+        assert!(refs.detail.contains("domains.derive"), "{}", refs.detail);
+    }
+
+    #[test]
+    fn cred_role_requirement_without_cred_toml_says_so() {
+        // 契约写了 `cred_role_any` 却没写 `cred_toml` —— 规则根本没法判，
+        // 必须报出来（否则这条关系会永远“成立”）。
+        let root = tmp("cred-no-toml");
+        fs::write(
+            root.join(SCHEMA),
+            "version: 1\nrelations:\n  - id: need-role\n    when: { var: CENTER_OPEN_ADDR }\n    require:\n      cred_role_any: [api]\n",
+        )
+        .expect("write schema");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        let stack = Stack::new(&root);
+        let findings = group(&stack, &vars_of(&[("CENTER_OPEN_ADDR", "0.0.0.0:3104")]));
+        let relation = find(&findings, "values.implies");
+        assert_eq!(relation.status, crate::Status::Fail, "{relation:#?}");
+        assert!(relation.detail.contains("cred_toml"), "{}", relation.detail);
+    }
+
+    #[test]
+    fn cred_roles_reads_a_quoted_list() {
+        let root = tmp("cred-roles");
+        fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
+        fs::write(
+            root.join("identity/center/cred/cred.toml"),
+            "[client]\nroles = [\"admin\", 'api']  # 注释里的内容不算\nother = 1\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let roles = cred_roles(&stack, "identity/center/cred/cred.toml").expect("读得到");
+        assert_eq!(roles, ["admin", "api"]);
+        assert_eq!(cred_roles(&stack, "identity/center/cred/nope.toml"), None);
+    }
+
+    #[test]
+    fn cred_roles_without_the_key_is_an_empty_list_not_an_error() {
+        // 文件在、但还没有 `roles` 行（接入命令跑了一半）：要报「空」，不是「缺文件」。
+        let root = tmp("cred-empty");
+        fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
+        fs::write(
+            root.join("identity/center/cred/cred.toml"),
+            "# roles = [\"admin\"]\n[client]\nissuer = \"x\"\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        assert_eq!(
+            cred_roles(&stack, "identity/center/cred/cred.toml"),
+            Some(Vec::new())
+        );
+    }
+
+    // ── 模板引用 / 现场值解析 ────────────────────────────────────────
+
+    #[test]
+    fn template_refs_reads_defaults_and_underscores() {
+        let refs = template_refs("a\nlisten = ${APP_PORT:-3100}\nb = ${X_Y_Z}\nc = ${A}${B}\n");
+        assert_eq!(refs, ["APP_PORT", "X_Y_Z", "A", "B"]);
+    }
+
+    #[test]
+    fn template_refs_ignores_comment_lines_and_non_names() {
+        // 注释行里的 `${VAR}` 是说明文字；小写不是这儿的变量名。
+        // `${A-B}` 是 compose 的「A 为空时用 B」写法 —— 引用的仍然是 `A`。
+        let refs = template_refs(
+            "# 示例：${IN_COMMENT}\n  # 缩进注释也算\nok = ${lower_case} ${A-B} ${REAL}\n",
+        );
+        assert_eq!(refs, ["A", "REAL"], "{refs:?}");
+    }
+
+    #[test]
+    fn parse_sys_value_skips_list_items_and_unquotes_values() {
+        let parsed = parse_sys_value(
+            "# WEB_DOMAIN: center.example.com\nWEB_DOMAIN: 'wgc.test'\nPORT: \"3100\"\n- name: x\n  value: 1\nNOT_A_KEY: a:b\n",
+        );
+        assert_eq!(
+            parsed.get("WEB_DOMAIN").map(String::as_str),
+            Some("wgc.test")
+        );
+        assert_eq!(parsed.get("PORT").map(String::as_str), Some("3100"));
+        assert_eq!(parsed.get("NOT_A_KEY").map(String::as_str), Some("a:b"));
+        assert!(!parsed.contains_key("name"), "列表项不算键：{parsed:?}");
+        // 缩进行是列表项的子项，不是这个文件的键（否则 `value` 会被当成未知键报错）。
+        assert!(!parsed.contains_key("value"), "{parsed:?}");
+    }
+
+    #[test]
+    fn parse_sys_value_strips_a_bom() {
+        let parsed = parse_sys_value("\u{feff}WEB_DOMAIN: wgc.test\n");
+        assert_eq!(
+            parsed.get("WEB_DOMAIN").map(String::as_str),
+            Some("wgc.test"),
+            "BOM 不能让第一个键消失：{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn site_value_wins_over_env_for_required_items() {
+        // 现场值文件优先：改了 values 但还没 localize，也要按新值判（否则“改完还是报旧错”）。
+        let root = tmp("site-first");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        fs::write(
+            root.join("values/t/sys_value.yml"),
+            "WEB_WGC_DOMAIN: wgc.dev.wist.lab\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let findings = group(
+            &stack,
+            &vars_of(&[("WEB_WGC_DOMAIN", "center.example.com")]),
+        );
+        let required = find(&findings, "values.site_required");
+        assert_eq!(required.status, crate::Status::Ok, "{required:#?}");
+    }
+
+    fn empty_schema() -> Schema {
+        serde_yaml::from_str("version: 1").expect("最小契约")
+    }
+
+    #[test]
+    fn public_surface_is_skipped_when_the_contract_does_not_declare_one() {
+        // “哪个变量是对外反代的绑定”是栈的数据：没声明就不判，不能猜一个 WEB_BIND_IP。
+        let root = tmp("no-surface");
+        fs::write(
+            root.join(SCHEMA),
+            "version: 1\nsite_required:\n  WEB_WGC_DOMAIN: [center.example.com]\n",
+        )
+        .expect("write schema");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        let stack = Stack::new(&root);
+        let findings = group(&stack, &vars_of(&[("WEB_BIND_IP", "0.0.0.0")]));
+        let exposure = find(&findings, "exposure.public_surface");
+        assert_eq!(exposure.status, crate::Status::Ok, "{exposure:#?}");
+        assert!(exposure.title.contains("没有声明"), "{exposure:#?}");
+    }
+
+    #[test]
+    fn unreadable_explicit_values_file_fails_instead_of_silently_skipping() {
+        // `WIST_STACKCHECK_VALUES` 写错路径时，键名校验整组失效 —— 不能只报 WARN。
+        let site = SiteValues {
+            paths: Vec::new(),
+            entries: BTreeMap::new(),
+            unreadable: Some("/nonexistent/sys_value.yml（No such file）".to_string()),
+        };
+
+        let source = source(&site);
+        assert_eq!(source.status, crate::Status::Fail, "{source:#?}");
+        assert!(source.detail.contains(VALUES_ENV) || source.detail.contains("nonexistent"));
+
+        // 同一现场下不能再说“跳过键名校验”（那是“没配”的语义）。
+        let unknown = unknown(&empty_schema(), &site, None);
+        assert_eq!(unknown.status, crate::Status::Warn, "{unknown:#?}");
+        assert!(unknown.title.contains("读不到"), "{unknown:#?}");
+    }
+
+    #[test]
+    fn missing_values_directory_is_still_just_a_notice() {
+        // 真的没配 values（不是路径写错）：保持 WARN，不要误报成错误。
+        let site = SiteValues {
+            paths: Vec::new(),
+            entries: BTreeMap::new(),
+            unreadable: None,
+        };
+        assert_eq!(source(&site).status, crate::Status::Warn);
+        assert_eq!(
+            unknown(&empty_schema(), &site, None).status,
+            crate::Status::Ok
+        );
     }
 }

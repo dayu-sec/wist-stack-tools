@@ -227,9 +227,14 @@ pub fn expand(raw: &str, vars: &BTreeMap<String, String>) -> String {
             return out;
         };
         let expr = &after[..end];
+        // `${VAR:-default}` 与 `${VAR-default}` 都是 compose 的写法，区别只在
+        // 「空值算不算已设置」。对栈级判据来说两者没差 —— 值空就用默认。
         let (name, default) = match expr.split_once(":-") {
             Some((name, default)) => (name, Some(default)),
-            None => (expr, None),
+            None => match expr.split_once('-') {
+                Some((name, default)) => (name, Some(default)),
+                None => (expr, None),
+            },
         };
         match vars.get(name.trim()) {
             Some(value) if !value.trim().is_empty() => out.push_str(value),
@@ -649,10 +654,13 @@ pub fn identity_files(stack: &Stack, profile: &Profile) -> Vec<Finding> {
 
 // ── 6. TLS 证书 ────────────────────────────────────────────────────────────
 
-/// 中心叶证书必须在有效期内、且 SAN 覆盖**两个**域名（管理面 + 网关面）。
+/// `compose` 里的挂载源 ↔ localize 实际落盘位置 ↔ 容器内 target 三者一致。
 ///
-/// 不能用子串匹配：`*.a.b` 只覆盖**一层**，`gw.example.com.evil.net` 也不能算覆盖
-/// `gw.example.com`。
+/// 判据是「用变量写出来的路径，拓展开之后就是 localize 写的那个目录」，
+/// 所以单独覆盖 `*_CONFIG_DIR` 一类变量会在这里被抓住（localize 按固定路径渲染）。
+///
+/// （TLS 叶证书的 SAN 判据不在这里：它在各栈自己的 `checks.rs`，因为证书路径与
+/// 需要覆盖的域名都是栈的现场事实。）
 pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding> {
     const CODE: &str = "layout.mounts";
 
@@ -741,8 +749,8 @@ pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Findi
     } else {
         vec![
             Finding::fail(CODE, "compose 挂载与落点不一致", problems.join("；")).with_hint(
-                "别单独覆盖 CENTER_CONFIG_DIR / CENTER_ARTIFACT_DIR / GIT_PROXY_CONFIG_DIR / \
-                 PG_INITDB_DIR / WEB_NGINX_CONF：localize 按固定路径渲染；\
+                "别单独覆盖挂载源类变量（`*_CONFIG_DIR` / `*_ARTIFACT_DIR` / `*_INITDB_DIR` /\
+                 `*_NGINX_CONF` …）：localize 按固定路径渲染；\
                  缺目录先跑 `gops sys localize`（Docker 会把缺失目录建成 root:root）",
             ),
         ]
@@ -1069,9 +1077,7 @@ pub fn compose_ports(compose: &str, vars: &BTreeMap<String, String>) -> Vec<Publ
         }
         let list = rest.trim_start_matches('[').trim_end_matches(']');
         for item in list.split(',') {
-            if let Some(port) = parse_short_port(item) {
-                out.push(port);
-            }
+            out.extend(parse_short_ports(item));
         }
     }
 
@@ -1085,14 +1091,15 @@ pub fn compose_ports(compose: &str, vars: &BTreeMap<String, String>) -> Vec<Publ
         };
         // 长语法：`- target: 3000` 加后续 `published: 443` / `host_ip: 127.0.0.1` / `protocol: udp`
         if item.contains("target:") || item.contains("published:") {
-            let mut published = None;
+            let mut published: Option<String> = None;
             let mut protocol = "tcp".to_string();
             let mut bind_ip = None;
             let mut scan = |text: &str| {
-                if let Some((_, value)) = text.split_once("published:")
-                    && let Ok(port) = value.trim().trim_matches('"').trim_end_matches(',').parse()
-                {
-                    published = Some(port);
+                if let Some((_, value)) = text.split_once("published:") {
+                    let value = value.trim().trim_matches('"').trim_end_matches(',');
+                    if !value.is_empty() {
+                        published = Some(value.to_string());
+                    }
                 }
                 if let Some((_, value)) = text.split_once("protocol:") {
                     protocol = value
@@ -1113,29 +1120,29 @@ pub fn compose_ports(compose: &str, vars: &BTreeMap<String, String>) -> Vec<Publ
                 scan(lines[index]);
                 index += 1;
             }
-            if let Some(host_port) = published {
-                out.push(PublishedPort {
-                    host_port,
-                    protocol,
-                    bind_ip,
-                });
+            if let Some(spec) = published {
+                for host_port in ports_in_range(&spec) {
+                    out.push(PublishedPort {
+                        host_port,
+                        protocol: protocol.clone(),
+                        bind_ip: bind_ip.clone(),
+                    });
+                }
             }
             continue;
         }
         // 短语法：`"[ip:]host:container[/proto]"`
         let expanded = expand(item.trim().trim_matches('"'), vars);
-        if let Some(port) = parse_short_port(&expanded) {
-            out.push(port);
-        }
+        out.extend(parse_short_ports(&expanded));
     }
     out
 }
 
-/// 短语法 `"[ip:]host:container[/proto]"`。
+/// 短语法 `"[ip:]host:container[/proto]"`，**端口区间会展开**（`8000-8010:8000-8010`）。
 ///
-/// IPv6 的宿主地址必须带方括号（`[::1]:8080:80`）：直接按 `:` 切会把它
-/// 错当成「段数不对」而**静默跳过**，于是端口冲突永远查不出来。
-pub fn parse_short_port(raw: &str) -> Option<PublishedPort> {
+/// Docker 允许在 compose 里写区间（`docker ps` 也会把相邻端口折叠成 `3102-3103`）。
+/// 以前区间写法会直接解析失败然后**静默丢弃** —— 于是 `port.available` 永远看不到它们。
+pub fn parse_short_ports(raw: &str) -> Vec<PublishedPort> {
     let owned = raw.trim().trim_matches('"').trim_matches('\'');
     let (spec, protocol) = match owned.split_once('/') {
         Some((spec, protocol)) => (spec, protocol.to_string()),
@@ -1143,10 +1150,13 @@ pub fn parse_short_port(raw: &str) -> Option<PublishedPort> {
     };
 
     let (bracket_ip, rest) = match spec.strip_prefix('[') {
-        Some(after) => {
-            let (ip, tail) = after.split_once(']')?;
-            (Some(ip.to_string()), tail.strip_prefix(':')?)
-        }
+        Some(after) => match after.split_once(']') {
+            Some((ip, tail)) => match tail.strip_prefix(':') {
+                Some(rest) => (Some(ip.to_string()), rest),
+                None => return Vec::new(),
+            },
+            None => return Vec::new(),
+        },
         None => (None, spec),
     };
 
@@ -1156,14 +1166,51 @@ pub fn parse_short_port(raw: &str) -> Option<PublishedPort> {
         ([host, _container], None) => (*host, None),
         ([ip, host, _container], None) => (*host, Some((*ip).to_string())),
         ([host, _container], Some(ip)) => (*host, Some(ip)),
-        _ => return None, // 只写了容器端口 / 形状不认识 = 不发布到宿主
+        _ => return Vec::new(), // 只写了容器端口 / 形状不认识 = 不发布到宿主
     };
-    let host_port = host.trim().parse::<u16>().ok()?;
-    Some(PublishedPort {
-        host_port,
-        protocol,
-        bind_ip,
-    })
+
+    ports_in_range(host)
+        .into_iter()
+        .map(|host_port| PublishedPort {
+            host_port,
+            protocol: protocol.clone(),
+            bind_ip: bind_ip.clone(),
+        })
+        .collect()
+}
+
+/// 兼容旧调用：只取一个端口（区间取起点）。新代码用 [`parse_short_ports`]。
+pub fn parse_short_port(raw: &str) -> Option<PublishedPort> {
+    parse_short_ports(raw).into_iter().next()
+}
+
+/// `"3100"` 或 `"8000-8010"` → 端口列表。
+///
+/// 区间上界解析不了时至少返回起点（宁可只查一个，也不静默丢掉整个映射）；
+/// 超过 [`MAX_RANGE`] 的区间不展开 —— 判据不该因为一个离谱数字把内存撑爆。
+fn ports_in_range(spec: &str) -> Vec<u16> {
+    const MAX_RANGE: u32 = 256;
+    let spec = spec.trim();
+    let (start, end) = match spec.split_once('-') {
+        Some((start, end)) => (start.trim(), Some(end.trim())),
+        None => (spec, None),
+    };
+    let Ok(start) = start.parse::<u16>() else {
+        return Vec::new();
+    };
+    let Some(end) = end else {
+        return vec![start];
+    };
+    let Ok(end) = end.parse::<u16>() else {
+        return vec![start];
+    };
+    if end < start {
+        return vec![start];
+    }
+    if u32::from(end) - u32::from(start) + 1 > MAX_RANGE {
+        return vec![start];
+    }
+    (start..=end).collect()
 }
 
 pub fn compose_images(compose: &str, vars: &BTreeMap<String, String>) -> Vec<String> {
@@ -1259,6 +1306,32 @@ pub fn port_state(bind_ip: Option<&str>, port: u16) -> PortState {
 /// 不用 `project.working_dir`：栈目录搬过位置后，仍在跑的容器带的是**旧路径**标签，
 /// 按路径过滤会漏掉自己。项目名跨路径稳定。
 pub fn compose_project_name(stack: &Stack, compose: &str, profile: &Profile) -> String {
+    let fallback = stack
+        .root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(profile.project_fallback);
+    project_name_from(compose, fallback)
+}
+
+/// 从栈根自己找 compose、自己算项目名（`stamp.*` 用）。
+///
+/// **不要按 `project.working_dir` 过滤容器**：栈目录搬过位置后，仍在跑的容器带的
+/// 是**旧路径**标签，按路径过滤会“找不到容器”，于是一条本该报「配置变了没重启」
+/// 的判据会静默变成绿色。项目名跨路径稳定。
+pub fn stack_project_name(stack: &Stack) -> String {
+    let compose = compose_file(stack)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let fallback = stack
+        .root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("stack");
+    project_name_from(&compose, fallback)
+}
+
+fn project_name_from(compose: &str, fallback: &str) -> String {
     if let Ok(value) = std::env::var("COMPOSE_PROJECT_NAME")
         && !value.trim().is_empty()
     {
@@ -1278,12 +1351,7 @@ pub fn compose_project_name(stack: &Stack, compose: &str, profile: &Profile) -> 
         }
         break;
     }
-    stack
-        .root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(profile.project_fallback)
-        .to_string()
+    fallback.to_string()
 }
 
 pub fn our_published_ports(
@@ -1422,7 +1490,13 @@ pub fn ports_available_with(
     )]
 }
 
+/// 跑外部命令，**超时就 kill**。返回 `(成功, stdout, stderr)`；起不来（没装）返回 `None`。
+///
+/// stdout/stderr 由**单独线程边跑边读**：输出超过管道缓冲区（~64KB）时，子进程会阻塞在
+/// 写而不是退出 —— 那种情况下轮询一直看到「还没结束」，最后把自己的超时当成对方的超时，
+/// 报出一条假的「超时」。
 pub fn run_with_timeout(program: &str, args: &[&str], secs: u64) -> Option<(bool, String, String)> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(program)
@@ -1431,15 +1505,30 @@ pub fn run_with_timeout(program: &str, args: &[&str], secs: u64) -> Option<(bool
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child.wait_with_output().ok()?;
+                let out = stdout_reader.join().unwrap_or_default();
+                let err = stderr_reader.join().unwrap_or_default();
                 return Some((
                     status.success(),
-                    String::from_utf8_lossy(&output.stdout).to_string(),
-                    String::from_utf8_lossy(&output.stderr).to_string(),
+                    String::from_utf8_lossy(&out).to_string(),
+                    String::from_utf8_lossy(&err).to_string(),
                 ));
             }
             Ok(None) if std::time::Instant::now() >= deadline => {
@@ -1590,7 +1679,7 @@ pub fn image_reachable_with(
 
 #[cfg(test)]
 mod tests {
-    use super::published_ports_from_ps;
+    use super::*;
 
     /// 现场原样：docker 把 3102 / 3103 折叠成区间。
     #[test]
@@ -1623,5 +1712,268 @@ mod tests {
     fn published_ports_ignore_unparsable_and_oversized_ranges() {
         let output = "127.0.0.1:1-65535->1-65535/tcp, 127.0.0.1:x->y/tcp, 3100->1/tcp";
         assert!(published_ports_from_ps(output).is_empty());
+    }
+
+    #[test]
+    fn run_with_timeout_kills_a_hanging_command() {
+        // `stamp.*` 的 docker 调用靠它 —— 卡住的进程必须被收掉，不能把 diagnose 拖死。
+        let Some((ok, _, stderr)) = run_with_timeout("sh", &["-c", "sleep 5"], 1) else {
+            return; // 没有 sh（非 unix）就跳过
+        };
+        assert!(!ok);
+        assert!(stderr.contains("超时"), "{stderr}");
+    }
+
+    #[test]
+    fn run_with_timeout_handles_more_output_than_the_pipe_buffer() {
+        // 管道缓冲区约 64KB：不边跑边读的话，子进程会阻塞在写而不是退出，
+        // 轮询一直看到「没结束」→ 最后报一条**假超时**。
+        let Some((ok, stdout, _)) = run_with_timeout("sh", &["-c", "yes x | head -c 200000"], 5)
+        else {
+            return; // 没有 sh（非 unix）就跳过
+        };
+        assert!(ok, "大输出不该被判成超时");
+        assert_eq!(stdout.len(), 200_000);
+    }
+
+    // ── compose 端口解析 ────────────────────────────────────────────────
+
+    #[test]
+    fn short_syntax_expands_a_port_range() {
+        // 区间以前会解析失败然后**静默丢弃** —— `port.available` 永远看不到它们。
+        let ports = parse_short_ports("127.0.0.1:8000-8002:8000-8002");
+        let hosts: Vec<u16> = ports.iter().map(|port| port.host_port).collect();
+        assert_eq!(hosts, [8000, 8001, 8002]);
+        assert!(
+            ports
+                .iter()
+                .all(|port| port.bind_ip.as_deref() == Some("127.0.0.1"))
+        );
+        assert!(ports.iter().all(|port| port.protocol == "tcp"));
+    }
+
+    #[test]
+    fn short_syntax_range_keeps_the_protocol() {
+        let ports = parse_short_ports("1514-1515:1514-1515/udp");
+        assert_eq!(ports.len(), 2);
+        assert!(ports.iter().all(|port| port.protocol == "udp"));
+        assert!(ports.iter().all(|port| port.bind_ip.is_none()));
+    }
+
+    #[test]
+    fn absurd_ranges_degrade_to_the_first_port() {
+        // 不展开 65535 个端口（判据不该把内存撑爆），也不能丢掉整个映射。
+        let ports = parse_short_ports("8000-65535:8000-65535");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].host_port, 8000);
+
+        // 倒序 / 上界不是数字：至少报出起点。
+        assert_eq!(
+            parse_short_port("9000-8000:1").map(|p| p.host_port),
+            Some(9000)
+        );
+        assert_eq!(
+            parse_short_port("9000-x:1").map(|p| p.host_port),
+            Some(9000)
+        );
+    }
+
+    #[test]
+    fn short_syntax_still_ignores_container_only_mappings() {
+        // `"3100"` / `"[::1]:abc:1"` 这类不该被当成「发布到宿主」。
+        assert!(parse_short_ports("3100").is_empty());
+        assert!(parse_short_ports("127.0.0.1::3100").is_empty());
+        assert!(parse_short_ports("[::1]3100:3100").is_empty());
+    }
+
+    #[test]
+    fn compose_ports_expands_ranges_in_both_syntaxes() {
+        let compose = "\
+services:
+  a:
+    ports:
+      - \"8000-8001:8000-8001\"
+  b:
+    ports:
+      - target: 9000
+        published: \"9100-9101\"
+";
+        let mut ports: Vec<u16> = compose_ports(compose, &BTreeMap::new())
+            .iter()
+            .map(|port| port.host_port)
+            .collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [8000, 8001, 9100, 9101]);
+    }
+
+    // ── compose 项目名（`stamp.*` 靠它找容器） ────────────────────────
+
+    fn project_dir(name: &str) -> std::path::PathBuf {
+        // 父目录唯一（并发隔离），**末段就是项目名**（compose 拿目录名当项目名）。
+        let parent =
+            std::env::temp_dir().join(format!("wist-core-project-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let dir = parent.join(name);
+        std::fs::create_dir_all(dir.join("sys")).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn project_name_prefers_the_compose_top_level_name() {
+        if std::env::var("COMPOSE_PROJECT_NAME").is_ok() {
+            return; // 调用方覆盖优先，那种情况不在本用例范围
+        }
+        let dir = project_dir("named");
+        std::fs::write(
+            dir.join("sys/docker-compose.yml"),
+            "name: demo-stack\nservices:\n  a:\n    volumes:\n      - name: not-the-project\n",
+        )
+        .expect("write");
+        assert_eq!(stack_project_name(&Stack::new(&dir)), "demo-stack");
+    }
+
+    #[test]
+    fn project_name_falls_back_to_the_directory_name() {
+        if std::env::var("COMPOSE_PROJECT_NAME").is_ok() {
+            return;
+        }
+        let dir = project_dir("fallback-stack");
+        std::fs::write(dir.join("sys/docker-compose.yml"), "services: {}\n").expect("write");
+        // compose 自己也会拿目录名当项目名。
+        assert_eq!(stack_project_name(&Stack::new(&dir)), "fallback-stack");
+    }
+
+    #[test]
+    fn expand_supports_both_default_syntaxes() {
+        let mut vars = BTreeMap::new();
+        vars.insert("SET_VAR".to_string(), "value".to_string());
+
+        // `${VAR:-d}` 与 `${VAR-d}` 都是 compose 的写法。
+        assert_eq!(expand("${SET_VAR:-fallback}", &vars), "value");
+        assert_eq!(expand("${SET_VAR-fallback}", &vars), "value");
+        assert_eq!(expand("${MISSING_VAR:-fallback}", &vars), "fallback");
+        assert_eq!(expand("${MISSING_VAR-fallback}", &vars), "fallback");
+        assert_eq!(expand("${MISSING_VAR}", &vars), "");
+        // 未闭合的 `${` 原样保留，不能把后面的内容吃掉。
+        assert_eq!(expand("a${BROKEN", &vars), "a${BROKEN");
+    }
+
+    // ── 域名层（数据在 `sys/setting/schema.yml`，不在 Profile） ──────────────
+
+    use crate::profile::PublicUrlSpec;
+    use crate::schema::{Derive, Domain, DomainEntry};
+    use std::collections::BTreeMap;
+
+    fn vars_of(pairs: &[(&str, &str)]) -> Vars {
+        let map = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect::<BTreeMap<String, String>>();
+        Vars {
+            map,
+            source: "test",
+            error: None,
+        }
+    }
+
+    fn derived_api() -> DomainEntry {
+        DomainEntry::Spec(Domain {
+            var: "API_DOMAIN".into(),
+            label: Some("网关面".into()),
+            derive: Some(Derive {
+                from: "WEB_DOMAIN".into(),
+                pattern: "api.{}".into(),
+            }),
+            san: true,
+        })
+    }
+
+    #[test]
+    fn domain_value_prefers_the_variable_over_the_derive() {
+        let vars = vars_of(&[("API_DOMAIN", "api.explicit"), ("WEB_DOMAIN", "web.test")]);
+        assert_eq!(
+            domain_value(&vars, &derived_api()).as_deref(),
+            Some("api.explicit")
+        );
+    }
+
+    #[test]
+    fn domain_value_derives_only_when_the_variable_is_empty() {
+        // 空字符串 = 没填（`Vars::get` 会滤掉），此时才用派生。
+        let vars = vars_of(&[("API_DOMAIN", ""), ("WEB_DOMAIN", "web.test")]);
+        assert_eq!(
+            domain_value(&vars, &derived_api()).as_deref(),
+            Some("api.web.test")
+        );
+
+        // 派生源也空 → 真的没有值，不能凭空造一个 `api.`。
+        let vars = vars_of(&[("API_DOMAIN", ""), ("WEB_DOMAIN", "")]);
+        assert_eq!(domain_value(&vars, &derived_api()), None);
+    }
+
+    #[test]
+    fn domain_configured_skips_empty_and_flags_placeholders_only() {
+        let domains = [
+            DomainEntry::Var("WEB_DOMAIN".into()),
+            DomainEntry::Var("OPEN_DOMAIN".into()),
+        ];
+
+        // 空值不管（那是 `values.site_required` / `relations` 的职责）。
+        let finding = domain_configured(&vars_of(&[("WEB_DOMAIN", "web.test")]), &domains);
+        assert_eq!(finding[0].status, crate::Status::Ok, "{finding:#?}");
+
+        // 占位值算错。
+        let finding = domain_configured(&vars_of(&[("WEB_DOMAIN", "web.example.com")]), &domains);
+        assert_eq!(finding[0].status, crate::Status::Fail, "{finding:#?}");
+        assert!(
+            finding[0].detail.contains("web.example.com"),
+            "{finding:#?}"
+        );
+    }
+
+    #[test]
+    fn domain_configured_is_silent_without_domains() {
+        assert!(domain_configured(&vars_of(&[("WEB_DOMAIN", "web.test")]), &[]).is_empty());
+    }
+
+    fn public_url_spec() -> PublicUrlSpec {
+        PublicUrlSpec {
+            main_config: "configs/center/wist-center.toml",
+            declaration: "identity/center/wist-center-pub.toml",
+            env: "identity/center/.env",
+            env_var: "CENTER_PUBLIC_URL",
+            port_var: "API_PORT",
+            default_port: "3100",
+            host_var: "WEB_DOMAIN",
+        }
+    }
+
+    #[test]
+    fn expected_public_url_needs_the_host_domain() {
+        let domains = [DomainEntry::Var("WEB_DOMAIN".into())];
+        let vars = vars_of(&[("API_PORT", "3100")]);
+        assert_eq!(
+            expected_public_url(&vars, &domains, &public_url_spec()),
+            None,
+            "没有域名就算不出期望地址，不能凭空给一个 https://:3100"
+        );
+    }
+
+    #[test]
+    fn expected_public_url_omits_the_default_https_port() {
+        let domains = [DomainEntry::Var("WEB_DOMAIN".into())];
+        let spec = public_url_spec();
+        let vars = vars_of(&[("WEB_DOMAIN", "web.test"), ("API_PORT", "443")]);
+        assert_eq!(
+            expected_public_url(&vars, &domains, &spec).as_deref(),
+            Some("https://web.test")
+        );
+
+        // 端口变量没配 → 用 spec 的缺省端口。
+        let vars = vars_of(&[("WEB_DOMAIN", "web.test")]);
+        assert_eq!(
+            expected_public_url(&vars, &domains, &spec).as_deref(),
+            Some("https://web.test:3100")
+        );
     }
 }

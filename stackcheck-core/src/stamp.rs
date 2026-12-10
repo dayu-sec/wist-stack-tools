@@ -100,10 +100,10 @@ fn applied(stack: &Stack) -> Finding {
         "ps",
         "-q",
         "--filter",
-        &format!(
-            "label=com.docker.compose.project.working_dir={}",
-            stack.root.display()
-        ),
+        // 按**项目名**过滤，不按 `project.working_dir`：栈目录搬过位置后，
+        // 仍在跑的容器带的是旧路径标签 → 按路径过滤会“找不到容器”，
+        // 这条判据就会静默变绿（而它存在的意义就是抳住“改完没重启”）。
+        &container_filter(&crate::checks::stack_project_name(stack)),
     ]) {
         Ok(ids) => ids,
         Err(err) => {
@@ -115,7 +115,7 @@ fn applied(stack: &Stack) -> Finding {
     }
 
     let mut args: Vec<String> = vec!["inspect".into(), "--format".into()];
-    args.push("{{.Name}}|{{.State.StartedAt}}".into());
+    args.push(INSPECT_FORMAT.into());
     args.extend(ids.split_whitespace().map(str::to_string));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let started = match docker(&refs) {
@@ -123,25 +123,7 @@ fn applied(stack: &Stack) -> Finding {
         Err(err) => return Finding::warn(CODE, "读不到容器启动时间", err),
     };
 
-    let mut stale: Vec<String> = Vec::new();
-    for line in started.lines() {
-        let Some((name, at_started)) = line.split_once('|') else {
-            continue;
-        };
-        // 两边都是 UTC ISO-8601（`YYYY-MM-DDTHH:MM:SS…Z`）：取到秒的 19 位前缀，
-        // 字符串序即时间序，不引入时间库。
-        let (Some(stamp_at), Some(container_at)) =
-            (iso_seconds(&changed_at), iso_seconds(at_started))
-        else {
-            continue;
-        };
-        if container_at < stamp_at {
-            stale.push(format!(
-                "{}（启动于 {container_at}，内容变于 {stamp_at}）",
-                name.trim_start_matches('/')
-            ));
-        }
-    }
+    let stale = stale_containers(&changed_at, &started);
 
     if stale.is_empty() {
         return Finding::ok(
@@ -158,6 +140,40 @@ fn applied(stack: &Stack) -> Finding {
     .with_hint(
         "改过配置就要重启：`gops run stop && gops run start`（只 `start` 不会重启未变更的容器）",
     )
+}
+
+/// 容器过滤串。按**项目名**（跨路径稳定），不按 `working_dir`（栈目录搬过就变旧）。
+fn container_filter(project: &str) -> String {
+    format!("label=com.docker.compose.project={project}")
+}
+
+const INSPECT_FORMAT: &str = "{{.Name}}|{{.State.StartedAt}}";
+
+/// 比对 `docker inspect` 的 `name|StartedAt` 行与指纹的 `changed_at`，
+/// 列出**启动时间早于内容变更时间**的容器。
+///
+/// 两边都是 UTC ISO-8601（`YYYY-MM-DDTHH:MM:SS…Z`）：取到秒的 19 位前缀，
+/// 字符串序即时间序，不引入时间库。解析不了的行跳过（不能让一条脏输出报出一堆假告警）。
+fn stale_containers(changed_at: &str, inspect: &str) -> Vec<String> {
+    let Some(stamp_at) = iso_seconds(changed_at) else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for line in inspect.lines() {
+        let Some((name, at_started)) = line.split_once('|') else {
+            continue;
+        };
+        let Some(container_at) = iso_seconds(at_started) else {
+            continue;
+        };
+        if container_at < stamp_at {
+            stale.push(format!(
+                "{}（启动于 {container_at}，内容变于 {stamp_at}）",
+                name.trim_start_matches('/')
+            ));
+        }
+    }
+    stale
 }
 
 fn stamp_file_exists(stack: &Stack) -> bool {
@@ -196,18 +212,21 @@ fn iso_seconds(value: &str) -> Option<&str> {
 }
 
 fn docker(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("docker")
-        .args(args)
-        .output()
-        .map_err(|err| format!("docker {}：{err}", args.first().copied().unwrap_or("")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "docker {} 失败：{}",
-            args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    docker_bin("docker", args, 10)
+}
+
+/// 跑外部命令（**带超时**）。单独抽出来是为了能测「超时 / 起不来」两条路径：
+/// 测试里用 `sh` 代替 `docker` 并把超时调成 1 秒，不必真的起 docker。
+fn docker_bin(bin: &str, args: &[&str], secs: u64) -> Result<String, String> {
+    // **必须带超时**：docker 守护进程卡住（Docker Desktop 睡眠、VM 扩容）时
+    // `docker ps` 会一直不返回，`gx run diagnose` 跟着挂死。
+    let label = args.first().copied().unwrap_or("");
+    let (ok, stdout, stderr) = crate::checks::run_with_timeout(bin, args, secs)
+        .ok_or_else(|| format!("{bin} {label}：起不来（没装或不在 PATH）"))?;
+    if !ok {
+        return Err(format!("{bin} {label} 失败：{}", stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(stdout)
 }
 
 #[cfg(test)]
@@ -249,5 +268,105 @@ mod tests {
         let finding = applied(&Stack::new(&dir));
         assert_eq!(finding.status, crate::Status::Warn);
         assert!(!finding.blocking);
+    }
+
+    #[test]
+    fn reads_changed_at_when_it_is_a_real_timestamp() {
+        let dir = std::env::temp_dir().join(format!("wist-stamp-changed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".run")).expect("mkdir");
+        fs::write(
+            dir.join(".run/deploy.json"),
+            "{\n  \"at\": \"2026-12-10T03:41:40Z\",\n  \"changed_at\": \"2026-12-10T03:41:39Z\",\n  \"files\": {\
+             \n    \"at\": \"deadbeef\"\n  }\n}\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&dir);
+        // 只认**顶层**那一个：`files` 里的同名键不能被当成时间。
+        assert_eq!(
+            field(&stack, "changed_at").as_deref(),
+            Some("2026-12-10T03:41:39Z")
+        );
+        assert_eq!(field(&stack, "at").as_deref(), Some("2026-12-10T03:41:40Z"));
+    }
+
+    // ── 容器过滤与「改完没重启」判定 ──────────────────────────────────
+
+    #[test]
+    fn container_filter_uses_the_project_label_not_the_working_dir() {
+        // `working_dir` 在栈目录搬过位置后会带旧路径，按它过滤会一个容器都找不到
+        // → 本该报「没重启」的判据静默变绿。
+        let filter = container_filter("wist-center-stack");
+        assert_eq!(filter, "label=com.docker.compose.project=wist-center-stack");
+        assert!(!filter.contains("working_dir"));
+    }
+
+    #[test]
+    fn stale_containers_lists_only_containers_started_before_the_change() {
+        let inspect = "\
+/wist-center-stack-center-1|2026-12-10T03:40:00.123Z
+\
+/wist-center-stack-web-1|2026-12-10T03:50:00.456Z
+\
+/wist-center-stack-pg-1|2026-12-10T03:48:04.999Z
+";
+        // 变更于 03:48:04：center 早于它（旧配置），web 晚于它，pg 同一秒不算旧。
+        let stale = stale_containers("2026-12-10T03:48:04Z", inspect);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert!(stale[0].contains("center"), "{stale:?}");
+        assert!(stale[0].contains("03:40:00"), "{stale:?}");
+    }
+
+    #[test]
+    fn stale_containers_ignores_rows_it_cannot_parse() {
+        // docker 报错信息、名字里带 `|`、时间格式不对 —— 都只能跳过，
+        // 不能让一条脏输出编出一堆假告警。
+        let inspect = "Error: No such object: abc\n\
+                       /odd|name|2026-12-10T03:40:00Z\n\
+                       /bad-time|not-a-timestamp\n";
+        assert!(stale_containers("2026-12-10T03:48:04Z", inspect).is_empty());
+
+        // 指纹自己写坏了（changed_at 不是时间）→ 不判，而不是把所有容器都报成旧。
+        assert!(stale_containers("garbage", "/a|2026-12-10T03:40:00Z").is_empty());
+    }
+
+    #[test]
+    fn docker_helper_reports_a_missing_program() {
+        let err = docker_bin("wist-stackcheck-no-such-binary", &["ps"], 1)
+            .expect_err("不存在的程序必须报错，不能 panic");
+        assert!(err.contains("起不来"), "{err}");
+    }
+
+    #[test]
+    fn docker_helper_times_out_instead_of_hanging() {
+        // 用 `sh` 冒充卡住的 docker：`stamp.*` 以前没有超时，diagnose 会被拖死。
+        if cfg!(not(unix)) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let err = docker_bin("sh", &["-c", "sleep 30"], 1).expect_err("应当超时");
+        assert!(err.contains("超时"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "没有及时返回：{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn docker_helper_returns_stdout_on_success() {
+        if cfg!(not(unix)) {
+            return;
+        }
+        assert_eq!(docker_bin("sh", &["-c", "echo hi"], 5).unwrap(), "hi\n");
+    }
+
+    #[test]
+    fn iso_seconds_never_panics_on_awkward_input() {
+        // `get(..19)` 落在多字节字符中间时返回 None，不能 panic（站点名可能是中文）。
+        assert_eq!(iso_seconds("二〇二六年十二月十日 03:41:39"), None);
+        assert_eq!(iso_seconds(""), None);
+        assert_eq!(iso_seconds("2026-12-10"), None, "只有日期的不是时间点");
+        assert_eq!(iso_seconds("2026/12/10 03:41:39"), None, "分隔符不对");
     }
 }

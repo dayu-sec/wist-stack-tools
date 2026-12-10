@@ -149,6 +149,10 @@ pub struct Schema {
     /// cred 接入材料（`cred_role_any` 谓词读它）；没有 cred 的栈不写。
     #[serde(default)]
     pub cred_toml: Option<String>,
+    /// 反向代理面：`bind` 绑全部网卡 ⇒ 管理面 API 被反代到公网（`exposure.public_surface`）。
+    /// 没写就不判（没有这个概念的行为）。
+    #[serde(default)]
+    pub public_surface: Option<PublicSurface>,
     /// 模板里可以引用、但**不在**变量表里的键（现场态 / 密钥类），显式豁免。
     #[serde(default)]
     pub not_stack_vars: Vec<String>,
@@ -209,6 +213,26 @@ impl Schema {
     /// 必须进叶证书 SAN 的域名。
     pub fn san_domains(&self) -> impl Iterator<Item = &DomainEntry> {
         self.domains.iter().filter(|entry| entry.san())
+    }
+}
+
+/// `exposure.public_surface` 的输入：哪一对变量代表「对外反代」。
+///
+/// 之前这个判定把 `WEB_BIND_IP` 硬编码在引擎里 —— 把栈的数据写进公共引擎，
+/// 换个栈（变量叫 `WEB_BIND` / 没有 web 面）就悄悄不成立。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSurface {
+    /// 绑定地址变量（`0.0.0.0` / `::` = 全部网卡）。
+    pub bind: String,
+    /// 输出里用的人读名；缺省 = 变量名。
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl PublicSurface {
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.bind)
     }
 }
 
@@ -273,5 +297,39 @@ domains:
         )
         .expect_err("拼错的字段必须拒");
         assert!(err.to_string().contains("sannd") || err.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn domain_spec_without_var_names_the_missing_field() {
+        // `domains` 条目最常错的两种就是：少写 `var`、把 `var` 写成字符串以外的形式。
+        let err =
+            serde_yaml::from_str::<Schema>("version: 1\nfaces: []\ndomains:\n  - { san: false }\n")
+                .expect_err("缺 var 必须拒");
+        assert!(err.to_string().contains("var"), "{err}");
+
+        let err = serde_yaml::from_str::<Schema>("version: 1\nfaces: []\ndomains:\n  - 42\n")
+            .expect_err("既不是字符串也不是映射的条目必须拒");
+        assert!(err.to_string().contains("domains 条目"), "{err}");
+    }
+
+    #[test]
+    fn san_domains_is_empty_without_a_domain_list() {
+        let schema = parse("version: 1\nfaces: []\n");
+        assert!(schema.domains.is_empty());
+        assert_eq!(schema.san_domains().count(), 0);
+    }
+
+    #[test]
+    fn load_rejects_an_unknown_schema_version() {
+        let dir = std::env::temp_dir().join(format!("wist-core-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys/setting")).expect("mkdir");
+        std::fs::write(dir.join(SCHEMA), "version: 2\nfaces: []\n").expect("write");
+        let err = load(&Stack::new(&dir)).expect_err("不认识的 version 必须拒");
+        assert!(err.contains("version=2"), "{err}");
+
+        // 缺文件 / YAML 坏了也不能“静默当成空契约”。
+        let missing = Stack::new(std::env::temp_dir().join("wist-core-schema-none"));
+        assert!(load(&missing).is_err());
     }
 }

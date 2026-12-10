@@ -14,19 +14,24 @@ use std::net::ToSocketAddrs;
 
 use crate::checks::Vars;
 use crate::schema::{self, Schema};
+use crate::values::{SiteValues, effective};
 use crate::{Finding, Stack};
 
 /// `port.unique`：同一个宿主端口被多个面占用（且绑定会撞）。
+///
+/// 取值用与 `values.*` 同一个**生效值**（现场值文件优先，其次 `.env`/默认值）：
+/// 改完 `values` 还没 localize 时，不能一半判据看新值、一半看旧值。
 pub fn port_unique(stack: &Stack, vars: &Vars) -> Finding {
     const CODE: &str = "port.unique";
     let schema = match schema::load(stack) {
         Ok(schema) => schema,
         Err(err) => return Finding::warn(CODE, "变量契约读不到，跳过", err),
     };
+    let site = SiteValues::load(stack);
 
     let mut by_port: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for face in &schema.faces {
-        let Some(port) = vars.get(&face.port) else {
+        let Some(port) = effective(vars, &site, &face.port) else {
             continue;
         };
         // 绑定缺省按「全部网卡」算：compose 里 `${空}:port:port` 本来就起不来，
@@ -34,7 +39,7 @@ pub fn port_unique(stack: &Stack, vars: &Vars) -> Finding {
         let bind = face
             .bind
             .as_deref()
-            .and_then(|var| vars.get(var))
+            .and_then(|var| effective(vars, &site, var))
             .unwrap_or("0.0.0.0")
             .to_string();
         by_port
@@ -75,18 +80,21 @@ fn is_any_addr(bind: &str) -> bool {
 }
 
 /// `dns.face`：对外域名能不能解析（解析结果列出来供人对照）。
+///
+/// 取值与 `values.*` 同口径（现场值优先），见 [`port_unique`]。
 pub fn dns_faces(stack: &Stack, vars: &Vars) -> Finding {
     const CODE: &str = "dns.face";
     let schema: Schema = match schema::load(stack) {
         Ok(schema) => schema,
         Err(err) => return Finding::warn(CODE, "变量契约读不到，跳过", err),
     };
+    let site = SiteValues::load(stack);
 
     let mut lines: Vec<String> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
     for entry in &schema.domains {
         let var = entry.var();
-        let Some(domain) = vars.get(var) else {
+        let Some(domain) = effective(vars, &site, var) else {
             continue;
         };
         // 只认「主机名」：值里带 scheme / 端口 / 路径的，说明它被当 URL 用了，跳过。
@@ -208,5 +216,82 @@ domains: [WEB_WGC_DOMAIN]
         let finding = dns_faces(&stack, &vars);
         assert_eq!(finding.status, crate::Status::Ok);
         assert!(finding.detail.is_empty());
+    }
+
+    #[test]
+    fn three_faces_on_one_port_conflict_pairwise() {
+        let dir = std::env::temp_dir().join(format!("wist-core-net-three-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys/setting")).expect("mkdir");
+        std::fs::write(
+            dir.join(schema::SCHEMA),
+            "version: 1\nfaces:\n  - { label: A, bind: A_BIND, port: A_PORT }\n  \
+             - { label: B, bind: B_BIND, port: B_PORT }\n  \
+             - { label: C, bind: C_BIND, port: C_PORT }\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&dir);
+        let vars = vars_of(&[
+            ("A_BIND", "10.0.0.1"),
+            ("A_PORT", "443"),
+            ("B_BIND", "10.0.0.1"),
+            ("B_PORT", "443"),
+            ("C_BIND", "0.0.0.0"),
+            ("C_PORT", "443"),
+        ]);
+        let finding = port_unique(&stack, &vars);
+        assert_eq!(finding.status, crate::Status::Fail);
+        // 三个面两两都撞：3 组。
+        assert!(finding.title.contains('3'), "{}", finding.title);
+    }
+
+    #[test]
+    fn missing_bind_variable_counts_as_all_interfaces() {
+        // 绑定变量没配（或不在变量表里）→ 按保守值 `0.0.0.0` 判，宁可多报不可漏报。
+        let stack = stack_with("no-bind");
+        let vars = vars_of(&[
+            ("CENTER_API_HOST_PORT", "443"),
+            ("WEB_BIND_IP", "10.0.0.2"),
+            ("WEB_HOST_PORT", "443"),
+        ]);
+        let finding = port_unique(&stack, &vars);
+        assert_eq!(finding.status, crate::Status::Fail, "{finding:#?}");
+        assert!(finding.detail.contains("0.0.0.0"), "{}", finding.detail);
+    }
+
+    #[test]
+    fn port_unique_prefers_the_site_values_over_the_env_snapshot() {
+        // 改了 values 但还没 localize：`.env` 里还是旧端口。同一份体检里不能一半看新值、
+        // 一半看旧值 —— 否则「把 Web 改成 443」这个冲突要等到下一次 localize 才看得到。
+        let stack = stack_with("site-first");
+        std::fs::create_dir_all(stack.root.join("values/t")).expect("mkdir");
+        std::fs::write(
+            stack.root.join("values/t/sys_value.yml"),
+            "WEB_HOST_PORT: 443\n",
+        )
+        .expect("write");
+        let vars = vars_of(&[
+            ("CENTER_API_BIND_IP", "10.0.0.1"),
+            ("CENTER_API_HOST_PORT", "443"),
+            ("WEB_BIND_IP", "10.0.0.1"),
+            ("WEB_HOST_PORT", "1443"),
+        ]);
+        let finding = port_unique(&stack, &vars);
+        assert_eq!(finding.status, crate::Status::Fail, "{finding:#?}");
+        assert!(finding.detail.contains("443"), "{}", finding.detail);
+    }
+
+    #[test]
+    fn different_ports_never_conflict() {
+        let stack = stack_with("distinct");
+        let vars = vars_of(&[
+            ("CENTER_API_BIND_IP", "0.0.0.0"),
+            ("CENTER_API_HOST_PORT", "3100"),
+            ("WEB_BIND_IP", "0.0.0.0"),
+            ("WEB_HOST_PORT", "1443"),
+        ]);
+        let finding = port_unique(&stack, &vars);
+        assert_eq!(finding.status, crate::Status::Ok, "{finding:#?}");
+        assert!(finding.title.contains('2'), "{}", finding.title);
     }
 }

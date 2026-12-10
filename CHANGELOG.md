@@ -4,6 +4,73 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-10
+
+### Fixed
+
+- **`parse_sys_value` treated indented lines as top-level keys.** Every line was `trim()`ed
+  first, so pasting a `merged_vars.yml` shape (`- name: X` + indented `value: Y`) produced a
+  phantom key named `value` — which then showed up as a `values.unknown` failure. The contract
+  is a flat `KEY: value` subset, so indented lines are now skipped. A leading UTF-8 BOM is
+  stripped too (otherwise the first key silently disappears).
+- **`cred_roles` broke on a trailing TOML comment.** `roles = ["admin"]  # note` yielded
+  `admin"]  # note` as the last role, so any `cred_role_any` relation could never be satisfied
+  on a hand-edited `cred.toml`. Comments are stripped before parsing.
+- **Port ranges were silently dropped** (`8000-8010:8000-8010`). `parse_short_port` required a
+  single `u16`, so a range mapping parsed to `None` and `port.available` never saw those ports —
+  in both the short syntax and the long `published: "9100-9101"` form. New `parse_short_ports`
+  expands ranges (capped at 256 entries; absurd or reversed ranges degrade to their first port
+  instead of vanishing). `parse_short_port` is kept as a thin wrapper.
+- **`expand` ignored the `${VAR-default}` spelling.** Only `${VAR:-default}` was handled, so
+  `${VAR-fallback}` was treated as a variable literally named `VAR-fallback` and expanded to an
+  empty string — `layout.mounts` then reported a path mismatch. Both spellings now work, and an
+  unterminated `${` is left as-is instead of swallowing the rest.
+- **An unreadable `WIST_STACKCHECK_VALUES` degraded to "no values file".** The path was dropped
+  when the read failed, so the whole key-name check silently skipped (WARN only) — exactly the
+  silent failure this group exists to prevent. `values.source` is now a blocking FAIL, and
+  `values.unknown` says it could not read the file instead of "none found".
+- **`stamp.applied` missed containers after the stack directory moved.** It filtered by
+  `com.docker.compose.project.working_dir`, but running containers keep the *old* path label, so
+  the check found none and reported "stack not running" (green). It now filters by the compose
+  project name (`checks::stack_project_name`), which is stable across moves.
+- **`stamp.*` could hang forever on a stuck docker daemon.** Its `docker ps` / `docker inspect`
+  calls had no timeout — a sleeping Docker Desktop blocked `gx run diagnose` indefinitely. They
+  now go through `checks::run_with_timeout` (10s) like every other external command in the crate.
+- **`run_with_timeout` could report a false timeout on large output.** It polled `try_wait`
+  without draining the pipes, so a child writing more than the ~64KB pipe buffer blocked on
+  `write` instead of exiting and got killed as “timed out”. stdout/stderr are now drained by
+  dedicated threads while the child runs.
+
+### Changed
+
+- **`exposure.public_surface` no longer hard-codes `WEB_BIND_IP`.** Which variable is the
+  externally-reverse-proxied binding is stack data, so it moved into the contract:
+  `public_surface: { bind: WEB_BIND_IP, label: Web }`. A stack that does not declare one now
+  reports “not declared, skipped” instead of silently looking up a variable it may not have.
+- **`port.unique` / `dns.face` now read the same *effective* value as `values.*`** (site values
+  first, then `.env` / defaults). Before, editing `values/` without running `localize` made half
+  the checks judge the new value and half judge the stale `.env`.
+- Documentation: `layout_mounts` carried a leftover doc comment describing the TLS/SAN check
+  (which moved to the stacks), and its hint named center-specific variables from inside the
+  shared engine. Both are now accurate and stack-agnostic.
+
+### Added
+
+- 43 more tests (36 → 79), closing the gaps found while reviewing the 0.2.0 surface:
+  domain entries (derive vs. explicit value, `san: false`, missing `var`, non-string entry,
+  `version: 2` rejection, empty list), `values.*` plumbing (`template_refs` defaults/comments/
+  lowercase, `sys_value` quoting + list items + BOM, `cred_roles` quoting and comments,
+  `schema_refs` catching a stale `derive.from`, site-value-over-`.env` precedence, unreadable
+  override file), port parsing (range expansion, absurd ranges, container-only mappings, both
+  syntaxes), site-values-first in `port.unique`, project-name discovery (compose `name:` vs.
+  directory fallback), container staleness (`container_filter` uses the project label;
+  `stale_containers` ignores rows it cannot parse, treats the same second as fresh, and stays
+  quiet when the stamp itself is unparsable), `docker_bin` (missing program, timeout on a
+  hanging child, stdout on success), `run_with_timeout` draining more output than the pipe
+  buffer, `stamp.*` (top-level field only, ISO parsing on awkward input), `public_surface`
+  (declared vs. absent), and `checks`' domain layer (`domain_value`, `domain_configured`,
+  `expected_public_url`).
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
