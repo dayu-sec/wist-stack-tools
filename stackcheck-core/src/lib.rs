@@ -3,7 +3,7 @@
 //! **只校验「栈自己生成的东西」**：渲染产物及其新鲜度、目录/挂载约定、密钥文件权限、
 //! 站点证书与域名、现场态值。组件配置键的语义由组件自己负责。
 //!
-//! 每个栈只提供一份 [`profile::Profile`] + 少量栈专属判据；本 crate 提供：
+//! 每个栈只提供一份 `sys/setting/schema.yml`（数据）+ 少量栈专属判据；本 crate 提供：
 //! - Flow Result v1 的 `Status` / `Finding` / `Stack` / `Options`
 //! - 通用判据（渲染、占位值、密钥、身份、挂载、public_url、端口、镜像）
 //! - compose / 路径 / TOML / x509 解析 helper
@@ -16,7 +16,6 @@ use std::path::PathBuf;
 pub mod checks;
 pub mod cli;
 pub mod net;
-pub mod profile;
 pub mod schema;
 pub mod stamp;
 pub mod values;

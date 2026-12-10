@@ -2,7 +2,7 @@
 //!
 //! 两个栈只提供：
 //! - `usage` 文本与 `--version` 行；
-//! - `run(stack, options) -> Vec<Finding>`（按 profile 跑全部判据）。
+//! - `run(stack, options) -> Vec<Finding>`（按 schema 跑全部判据）。
 //!
 //! 参数解析、JSON / 文本输出、结果文件追加去重、退出码优先级都在这里，只有一份实现。
 

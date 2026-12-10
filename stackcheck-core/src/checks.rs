@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::profile::{MountKind, Profile};
+use crate::schema::{self, Missing, MountKind, Schema};
 use crate::{Finding, Stack};
 
 // ── 变量：生效值，不是默认值 ───────────────────────────────────────────────
@@ -302,11 +302,11 @@ pub fn domain_value(vars: &Vars, entry: &crate::schema::DomainEntry) -> Option<S
 // ── 1. 渲染产物新鲜度 ──────────────────────────────────────────────────────
 
 /// 渲染产物（`gx.tpl` 的输出）必须不早于它的值文件 —— 否则就是「改了值没重渲」。
-pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
+pub fn render_freshness(stack: &Stack, schema: &Schema) -> Vec<Finding> {
     let mut out = Vec::new();
-    for pair in profile.render_pairs {
-        let rendered = stack.at(pair.rendered);
-        let source = stack.at(pair.source);
+    for pair in &schema.render_pairs {
+        let rendered = stack.at(&pair.rendered);
+        let source = stack.at(&pair.source);
         let (rendered_at, source_at) = (modified(&rendered), modified(&source));
         match (rendered_at, source_at) {
             // 两侧都在：正常判。
@@ -314,7 +314,7 @@ pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
                 if rendered_at < source_at {
                     out.push(
                         Finding::fail(
-                            pair.code,
+                            pair.code.clone(),
                             "渲染产物比它的值文件旧",
                             format!("{} 早于 {}", pair.rendered, pair.source),
                         )
@@ -322,7 +322,7 @@ pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
                     );
                 } else {
                     out.push(Finding::ok(
-                        pair.code,
+                        pair.code.clone(),
                         "渲染产物不早于值文件",
                         pair.rendered.to_string(),
                     ));
@@ -331,7 +331,7 @@ pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
             // 只有值文件：渲染没生成 → 该跑 localize（不能当成「这个组未部署」而静默跳过）。
             (None, Some(_)) => out.push(
                 Finding::warn(
-                    pair.code,
+                    pair.code.clone(),
                     "值文件在，但渲染产物缺失",
                     pair.rendered.to_string(),
                 )
@@ -340,7 +340,7 @@ pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
             // 只有渲染产物：来源（值文件 / 模板）不见了，判不了新旧，但也不能报绿。
             (Some(_), None) => out.push(
                 Finding::warn(
-                    pair.code,
+                    pair.code.clone(),
                     "有渲染产物但找不到它的值文件/模板",
                     format!("{}；无法判定是否过期", pair.rendered),
                 )
@@ -357,17 +357,21 @@ pub fn render_freshness(stack: &Stack, profile: &Profile) -> Vec<Finding> {
 
 /// 渲染产物里不该留占位值（`example.com` / `warpinsight.example` 之类）——
 /// 否则脚本会拿它当真值去连，而且往往没人发现。
-pub fn render_placeholders(stack: &Stack, profile: &Profile) -> Vec<Finding> {
+pub fn render_placeholders(stack: &Stack, schema: &Schema) -> Vec<Finding> {
+    if schema.placeholder_files.is_empty() {
+        return Vec::new(); // 契约没声明要扫哪些文件：不判，也不报绿
+    }
+    let patterns = schema.placeholders();
     let mut hits = Vec::new();
     let mut scanned = 0usize;
-    for rel in profile.placeholder_files {
+    for rel in &schema.placeholder_files {
         let Ok(text) = fs::read_to_string(stack.at(rel)) else {
             continue;
         };
         scanned += 1;
         for (index, line) in text.lines().enumerate() {
             let lowered = line.to_ascii_lowercase();
-            for pattern in profile.placeholder_patterns {
+            for pattern in &patterns {
                 if lowered.contains(&pattern.to_ascii_lowercase()) {
                     hits.push(format!("{rel}:{}: {pattern}", index + 1));
                 }
@@ -404,7 +408,7 @@ pub fn render_placeholders(stack: &Stack, profile: &Profile) -> Vec<Finding> {
 
 // ── 3. 域名 ────────────────────────────────────────────────────────────────
 
-/// 每个域名都必须由现场给出（或按 profile 的派生规则得到），不能停在默认占位值。
+/// 每个域名都必须由现场给出（或按 schema 的派生规则得到），不能停在默认占位值。
 /// 域名不得停在占位值。
 ///
 /// 清单来自 `sys/setting/schema.yml` 的 `domains`（与 `dns.face` / `tls.san_covers_domain`
@@ -452,7 +456,7 @@ pub fn domain_configured(vars: &Vars, domains: &[crate::schema::DomainEntry]) ->
 
 /// 栈根密钥与含凭据的渲染物不能被「其他用户」读到。权限位语义各家不同，这里只看 world 位。
 #[cfg(not(unix))]
-pub fn secret_perms(_stack: &Stack, _profile: &Profile) -> Vec<Finding> {
+pub fn secret_perms(_stack: &Stack, _schema: &Schema) -> Vec<Finding> {
     vec![Finding::ok(
         "secret.file_mode",
         "非 unix 平台，跳过权限检查",
@@ -461,17 +465,19 @@ pub fn secret_perms(_stack: &Stack, _profile: &Profile) -> Vec<Finding> {
 }
 
 #[cfg(unix)]
-pub fn secret_perms(stack: &Stack, profile: &Profile) -> Vec<Finding> {
-    use crate::profile::Missing;
+pub fn secret_perms(stack: &Stack, schema: &Schema) -> Vec<Finding> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut problems = Vec::new();
+    if schema.secret_files.is_empty() {
+        return Vec::new();
+    }
     let mut warnings = Vec::new();
     let mut blocking = false;
     let mut checked = 0usize;
 
-    for spec in profile.secret_files {
-        let path = stack.at(spec.path);
+    for spec in &schema.secret_files {
+        let path = stack.at(&spec.path);
         match fs::metadata(&path) {
             Ok(meta) => {
                 checked += 1;
@@ -479,7 +485,9 @@ pub fn secret_perms(stack: &Stack, profile: &Profile) -> Vec<Finding> {
                 if mode & 0o007 != 0 {
                     problems.push(format!(
                         "{}（{}）权限 {:o}：其他用户可读",
-                        spec.path, spec.label, mode
+                        spec.path,
+                        spec.label(),
+                        mode
                     ));
                     blocking |= spec.blocking;
                 } else if mode & 0o020 != 0 {
@@ -490,9 +498,9 @@ pub fn secret_perms(stack: &Stack, profile: &Profile) -> Vec<Finding> {
             }
             Err(_) => match spec.missing {
                 Missing::Skip => {}
-                Missing::Warn => warnings.push(format!("缺少 {}（{}）", spec.path, spec.label)),
+                Missing::Warn => warnings.push(format!("缺少 {}（{}）", spec.path, spec.label())),
                 Missing::Fail => {
-                    problems.push(format!("缺少 {}（{}）", spec.path, spec.label));
+                    problems.push(format!("缺少 {}（{}）", spec.path, spec.label()));
                     blocking |= spec.blocking;
                 }
             },
@@ -529,10 +537,10 @@ pub fn secret_perms(stack: &Stack, profile: &Profile) -> Vec<Finding> {
 }
 
 /// 私钥：扫 `identity/`，按**内容**识别（不靠文件名猜），world 可读一律 FAIL。
-pub fn private_key_mode(stack: &Stack, profile: &Profile) -> Vec<Finding> {
+pub fn private_key_mode(stack: &Stack, schema: &Schema) -> Vec<Finding> {
     #[cfg(not(unix))]
     {
-        let _ = (stack, profile);
+        let _ = (stack, schema);
         return vec![Finding::ok(
             "secret.private_key_mode",
             "非 unix 平台，跳过权限检查",
@@ -545,8 +553,11 @@ pub fn private_key_mode(stack: &Stack, profile: &Profile) -> Vec<Finding> {
         use std::os::unix::fs::PermissionsExt;
 
         let mut files = Vec::new();
-        for root in profile.private_key_roots {
+        for root in &schema.private_key_roots {
             walk_files(&stack.at(root), 5, &mut files);
+        }
+        if schema.private_key_roots.is_empty() {
+            return Vec::new();
         }
 
         let mut leaked = Vec::new();
@@ -588,7 +599,7 @@ pub fn private_key_mode(stack: &Stack, profile: &Profile) -> Vec<Finding> {
                 "没有扫到任何私钥文件",
                 format!(
                     "扫描 {} 个根目录；站点身份尚未生成？",
-                    profile.private_key_roots.join("、")
+                    schema.private_key_roots.join("、")
                 ),
             )];
         }
@@ -620,18 +631,21 @@ pub fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 // ── 5. 站点身份文件 ────────────────────────────────────────────────────────
 
 /// 身份是「证书 + 私钥」一对：缺叶证书/私钥会直接坏；缺 CA 私钥或 CA-G 只影响以后的操作。
-pub fn identity_files(stack: &Stack, profile: &Profile) -> Vec<Finding> {
+pub fn identity_files(stack: &Stack, schema: &Schema) -> Vec<Finding> {
     const CODE: &str = "identity.center_files";
+    if schema.identity_files.is_empty() {
+        return Vec::new();
+    }
     let mut missing = Vec::new();
     let mut blocking = false;
     let mut checked = 0usize;
 
-    for spec in profile.identity_files {
+    for spec in &schema.identity_files {
         checked += 1;
-        if stack.at(spec.path).is_file() {
+        if stack.at(&spec.path).is_file() {
             continue;
         }
-        missing.push(format!("{}（{}）", spec.path, spec.label));
+        missing.push(format!("{}（{}）", spec.path, spec.label()));
         blocking |= spec.blocking;
     }
 
@@ -652,17 +666,21 @@ pub fn identity_files(stack: &Stack, profile: &Profile) -> Vec<Finding> {
     vec![finding]
 }
 
-// ── 6. TLS 证书 ────────────────────────────────────────────────────────────
+// ── 6. compose 挂载 ────────────────────────────────────────────────────────
 
 /// `compose` 里的挂载源 ↔ localize 实际落盘位置 ↔ 容器内 target 三者一致。
 ///
 /// 判据是「用变量写出来的路径，拓展开之后就是 localize 写的那个目录」，
 /// 所以单独覆盖 `*_CONFIG_DIR` 一类变量会在这里被抓住（localize 按固定路径渲染）。
 ///
-/// （TLS 叶证书的 SAN 判据不在这里：它在各栈自己的 `checks.rs`，因为证书路径与
+/// （TLS 叶证书的 SAN 判据在上一节 `tls_certificate`：它是共享的，证书路径与
 /// 需要覆盖的域名都是栈的现场事实。）
-pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding> {
+pub fn layout_mounts(stack: &Stack, vars: &Vars, schema: &Schema) -> Vec<Finding> {
     const CODE: &str = "layout.mounts";
+
+    if schema.mounts.is_empty() {
+        return Vec::new(); // 契约没声明挂载对：不判
+    }
 
     let Some(compose_path) = compose_file(stack) else {
         return vec![
@@ -689,32 +707,32 @@ pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Findi
     }
 
     let mut problems = Vec::new();
-    for spec in profile.mounts {
-        match compose_mount_target(&compose, spec.source_expr) {
+    for spec in &schema.mounts {
+        match compose_mount_target(&compose, &spec.source) {
             None => {
                 problems.push(format!(
                     "compose 里找不到 `{}:{}` 的挂载",
-                    spec.source_expr, spec.target
+                    spec.source, spec.target
                 ));
                 continue;
             }
-            Some(found) if trim_slash(&found) != trim_slash(spec.target) => {
+            Some(found) if trim_slash(&found) != trim_slash(&spec.target) => {
                 problems.push(format!(
                     "`{}` 挂到 `{found}`，配置期望 `{}`",
-                    spec.source_expr, spec.target
+                    spec.source, spec.target
                 ));
                 continue;
             }
             Some(_) => {}
         }
 
-        let expanded = expand(spec.source_expr, &vars.map);
+        let expanded = expand(&spec.source, &vars.map);
         let actual = resolve_host_path(stack, &expanded);
-        let expected = resolve_host_path(stack, spec.expected_host);
+        let expected = resolve_host_path(stack, &spec.expected_host);
         if actual != expected {
             problems.push(format!(
                 "`{}` 展开为 `{}`，但 localize 写到 `{}`（变量被覆盖成别的路径？）",
-                spec.source_expr,
+                spec.source,
                 display_rel(stack, &actual),
                 spec.expected_host
             ));
@@ -723,6 +741,8 @@ pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Findi
         let exists = match spec.kind {
             MountKind::File => expected.is_file(),
             MountKind::Dir => expected.is_dir(),
+            // socket 由 docker 守护进程创建，落点不存在是正常的。
+            MountKind::Socket => true,
         };
         if !exists {
             problems.push(format!(
@@ -731,6 +751,7 @@ pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Findi
                 match spec.kind {
                     MountKind::File => "文件",
                     MountKind::Dir => "目录",
+                    MountKind::Socket => "socket",
                 }
             ));
         }
@@ -742,7 +763,7 @@ pub fn layout_mounts(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Findi
             "compose 挂载与落点自洽",
             format!(
                 "检查 {} 条挂载（变量来源 {}）",
-                profile.mounts.len(),
+                schema.mounts.len(),
                 vars.source
             ),
         )]
@@ -836,6 +857,220 @@ pub fn clean_mount_value(value: &str) -> String {
         .to_string()
 }
 
+// ── 7. TLS 叶证书 ──────────────────────────────────────────────────────
+
+/// `tls.san_covers_domain`：叶证书在有效期内、且 SAN 覆盖契约里 `san: true` 的域名。
+///
+/// 以前 center / gateway 各写一份，而且**已经分叉**（gateway 那份只校 `WEB_DOMAIN`，
+/// 连 Git Proxy 域名都不看）。现在“证书在哪、要覆盖哪些域名”全是 schema 数据，
+/// 判定只有这一份。
+///
+/// 不能用子串匹配：`*.a.b` 只覆盖**一层**，`gw.example.com.evil.net` 也不算覆盖
+/// `gw.example.com` —— 原来脚本里的 `grep -q "DNS:${domain}"` 两条都错。
+pub fn tls_certificate(stack: &Stack, vars: &Vars, schema: &Schema) -> Vec<Finding> {
+    const CODE: &str = "tls.san_covers_domain";
+    let Some(spec) = schema.tls.as_ref() else {
+        return Vec::new();
+    };
+    let hint = spec.hint.clone().unwrap_or_else(|| {
+        "跑一次 `gops sys localize`（签发脚本发现 SAN 缺域名会重签）".to_string()
+    });
+
+    let candidates = match tls_candidates(stack, spec) {
+        Ok(candidates) => candidates,
+        Err(message) => {
+            // 配置读不出来（文件缺 / 没有那个键）：WARN 而不是 FAIL ——
+            // 这条只能回答「证书与 SAN」，配置本身坏了另有判据。
+            return vec![Finding::warn(CODE, "读不到证书路径配置", message)];
+        }
+    };
+    if candidates.is_empty() {
+        // schema 写了 `tls:` 却既没 `cert` 也没 `cert_from`：契约自身矛盾，
+        // 不能报成「叶证书不存在」（那会把作者的错误指向现场）。
+        return vec![Finding::warn(
+            CODE,
+            "契约的 `tls` 段既没有 `cert` 也没有 `cert_from`",
+            "见 sys/setting/schema.yml",
+        )];
+    }
+    let Some(found) = candidates.iter().find(|path| path.is_file()) else {
+        return vec![
+            Finding::fail(
+                CODE,
+                "叶证书不存在",
+                format!(
+                    "{} 个候选位置都没找到：{}",
+                    candidates.len(),
+                    candidates
+                        .iter()
+                        .map(|path| display_rel(stack, path))
+                        .collect::<Vec<_>>()
+                        .join("，")
+                ),
+            )
+            .with_hint(hint),
+        ];
+    };
+
+    let leaf = match fs::read(found)
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| crate::x509::parse_pem(&bytes))
+    {
+        Ok(leaf) => leaf,
+        Err(err) => {
+            return vec![Finding::fail(
+                CODE,
+                format!("叶证书读不了：{err}"),
+                display_rel(stack, found),
+            )];
+        }
+    };
+
+    if !leaf.valid {
+        return vec![
+            Finding::fail(
+                CODE,
+                "叶证书不在有效期内",
+                format!("notBefore={} notAfter={}", leaf.not_before, leaf.not_after),
+            )
+            .with_hint(hint),
+        ];
+    }
+
+    if !vars.ok() {
+        return vec![Finding::warn(
+            CODE,
+            "读不到变量，跳过 SAN 判定",
+            "证书本身在有效期内（这一项只能判 expire）",
+        )];
+    }
+
+    let mut covered: Vec<(&str, String)> = Vec::new();
+    for entry in schema.san_domains() {
+        if let Some(value) = domain_value(vars, entry)
+            && !value.trim().is_empty()
+        {
+            covered.push((entry.label(), value));
+        }
+    }
+    if covered.is_empty() {
+        return vec![Finding::warn(
+            CODE,
+            "契约里没有需要校 SAN 的域名，跳过",
+            "证书本身在有效期内（这一项只能判 expire）",
+        )];
+    }
+
+    let uncovered: Vec<String> = covered
+        .iter()
+        .filter(|(_, domain)| !crate::x509::covers(&leaf, domain))
+        .map(|(label, domain)| format!("{label}={domain}"))
+        .collect();
+    let summary = crate::x509::san_summary(&leaf);
+    if uncovered.is_empty() {
+        return vec![Finding::ok(
+            CODE,
+            "叶证书 SAN 覆盖站点域名",
+            format!(
+                "{} ∈ [{summary}]",
+                covered
+                    .iter()
+                    .map(|(label, value)| format!("{label}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("，")
+            ),
+        )];
+    }
+    vec![
+        Finding::fail(
+            CODE,
+            "叶证书 SAN 不覆盖站点域名",
+            format!("未覆盖：{}；证书 SAN=[{summary}]", uncovered.join("，")),
+        )
+        .with_hint(hint),
+    ]
+}
+
+/// 叶证书可能的宿主位置。
+fn tls_candidates(stack: &Stack, spec: &schema::Tls) -> Result<Vec<PathBuf>, String> {
+    if let Some(cert) = &spec.cert {
+        // 固定路径也允许写绝对路径（站点把证书放在挂载外面的情况）。
+        return Ok(vec![if Path::new(cert).is_absolute() {
+            PathBuf::from(cert)
+        } else {
+            stack.at(cert)
+        }]);
+    }
+    let Some(from) = spec.cert_from.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let path = stack.at(&from.file);
+    let text = fs::read_to_string(&path).map_err(|err| format!("读不到 {}：{err}", from.file))?;
+    let doc = toml::from_str::<toml::Value>(&text)
+        .map_err(|err| format!("{} 解析失败：{err}", from.file))?;
+    let table = match from.section.as_deref() {
+        Some(section) => doc.get(section),
+        None => Some(&doc),
+    };
+    let raw = table
+        .and_then(|table| table.get(&from.key))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return Err(format!(
+            "{} 里没有 {}.{}",
+            from.file,
+            from.section.as_deref().unwrap_or("<根>"),
+            from.key
+        ));
+    }
+    Ok(resolve_candidates(stack, &raw, &spec.search))
+}
+
+/// 配置里写的证书路径 → 宿主上的候选位置。
+///
+/// 模板里的两个占位符：`{}` = 原值，`{rest}` = 去掉开头 `identity/` 的原值
+/// （容器内 `/config/identity/x` 挂的往往是宿主 `identity/<栈>/x`）。
+fn resolve_candidates(stack: &Stack, raw: &str, search: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let push = |out: &mut Vec<PathBuf>, value: String| {
+        let path = if Path::new(&value).is_absolute() {
+            PathBuf::from(&value)
+        } else {
+            stack.at(&value)
+        };
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+
+    // 模板里的 `{}` / `{rest}` 都被绑到**同一个基路径**上。
+    let from_base = |out: &mut Vec<PathBuf>, base: &str| {
+        for template in search {
+            push(out, expand_template(template, base));
+        }
+    };
+
+    push(&mut out, raw.to_string());
+    if Path::new(raw).is_absolute() {
+        // 容器内**绝对**路径（`/config/...`）：同一挂载映射回宿主。
+        if let Some(after) = raw.strip_prefix("/config/") {
+            from_base(&mut out, after);
+        }
+        return out;
+    }
+    from_base(&mut out, raw);
+    out
+}
+
+fn expand_template(template: &str, base: &str) -> String {
+    // `{rest}` = 去掉开头 `identity/` 的基路径（容器 `/config/identity/x` ↔ 宿主 `identity/<栈>/x`）。
+    let rest = base.strip_prefix("identity/").unwrap_or(base);
+    template.replace("{}", base).replace("{rest}", rest)
+}
+
 // ── 8. 现场态 public_url ──────────────────────────────────────────────────
 
 /// `public_url` 是站点现场事实：声明只写 `${VAR}`，真值在旁边的 `.env`。
@@ -847,11 +1082,11 @@ pub fn clean_mount_value(value: &str) -> String {
 pub fn public_url(
     stack: &Stack,
     vars: &Vars,
-    profile: &Profile,
+    schema: &Schema,
     domains: &[crate::schema::DomainEntry],
 ) -> Vec<Finding> {
     const CODE: &str = "layout.public_url";
-    let Some(spec) = profile.public_url.as_ref() else {
+    let Some(spec) = schema.public_url.as_ref() else {
         return Vec::new();
     };
     let mut blocking_problems = Vec::new();
@@ -859,7 +1094,7 @@ pub fn public_url(
     let mut warnings = Vec::new();
 
     // 1) 主配置不得重复定义 public_url。
-    let main = stack.at(spec.main_config);
+    let main = stack.at(&spec.main_config);
     match fs::read_to_string(&main) {
         Ok(text) => match toml::from_str::<toml::Value>(&text) {
             Ok(doc) => {
@@ -886,7 +1121,7 @@ pub fn public_url(
     }
 
     // 2) 现场态声明必须在。
-    let declaration = stack.at(spec.declaration);
+    let declaration = stack.at(&spec.declaration);
     if !declaration.is_file() {
         blocking_problems.push(format!(
             "缺少现场态声明 {}（组件读取的现场态配置）",
@@ -913,7 +1148,7 @@ pub fn public_url(
 
     // 3) `.env` 的生效值必须与当前域名 / 端口一致。
     if vars.ok() {
-        match env_var(&stack.at(spec.env), spec.env_var) {
+        match env_var(&stack.at(&spec.env), &spec.env_var) {
             None => warnings.push(format!(
                 "{} 没有 {}；组件会回落到声明里的默认值（占位域名）",
                 spec.env, spec.env_var
@@ -954,13 +1189,11 @@ pub fn public_url(
                 soft_problems.join("；"),
             )
             .non_blocking()
-            .with_hint(
-                format!(
-                    "改 {} 的 {}（localize 永不覆盖现场值）；改域名后必须手动跟着改，\
+            .with_hint(format!(
+                "改 {} 的 {}（localize 永不覆盖现场值）；改域名后必须手动跟着改，\
                      否则客户端会连到旧地址",
-                    spec.env, spec.env_var
-                ),
-            ),
+                spec.env, spec.env_var
+            )),
         ];
     }
     if !warnings.is_empty() {
@@ -980,14 +1213,21 @@ pub fn public_url(
 pub fn expected_public_url(
     vars: &Vars,
     domains: &[crate::schema::DomainEntry],
-    spec: &crate::profile::PublicUrlSpec,
+    spec: &crate::schema::PublicUrlSpec,
 ) -> Option<String> {
     let host_spec = domains.iter().find(|entry| entry.var() == spec.host_var)?;
     let host = domain_value(vars, host_spec)?;
     if host.trim().is_empty() {
         return None;
     }
-    let port = vars.get(spec.port_var).unwrap_or(spec.default_port);
+    let port = vars
+        .get(&spec.port_var)
+        .or(spec.default_port.as_deref())
+        .unwrap_or("");
+    if port.is_empty() {
+        // 端口既没变量也没缺省：不算出一个少端口的 URL 去和现场态比（会变成假告警）。
+        return None;
+    }
     if port == "443" {
         Some(format!("https://{host}"))
     } else {
@@ -1002,29 +1242,24 @@ pub fn normalize_url(value: &str) -> String {
 // ── 9. 数据库初始化脚本 ───────────────────────────────────────────────────
 
 /// `db-schema` 每次 start 都会读 `01_schema.sql`；文件丢了不是「以后再说」，是本次启动就坏。
-pub fn database_initdb(stack: &Stack, profile: &Profile) -> Vec<Finding> {
+pub fn database_initdb(stack: &Stack, schema: &Schema) -> Vec<Finding> {
     const CODE: &str = "database.initdb";
-    let Some(schema_file) = profile.schema_file else {
+    let Some(database) = schema.database.as_ref() else {
         return Vec::new();
     };
+    let schema_file = database.initdb.as_str();
     let path = stack.at(schema_file);
     match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() > 0 => vec![Finding::ok(
-            CODE,
-            "建表脚本就位",
-            schema_file.to_string(),
-        )],
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {
+            vec![Finding::ok(CODE, "建表脚本就位", schema_file.to_string())]
+        }
         Ok(_) => vec![
             Finding::fail(CODE, "建表脚本为空", schema_file.to_string())
                 .with_hint(format!("从版本包恢复 {schema_file}")),
         ],
         Err(err) => vec![
-            Finding::fail(
-                CODE,
-                "缺少建表脚本",
-                format!("{}：{err}", path.display()),
-            )
-            .with_hint(format!("每次 start 都会读它；从版本包恢复 {schema_file}")),
+            Finding::fail(CODE, "缺少建表脚本", format!("{}：{err}", path.display()))
+                .with_hint(format!("每次 start 都会读它；从版本包恢复 {schema_file}")),
         ],
     }
 }
@@ -1305,12 +1540,12 @@ pub fn port_state(bind_ip: Option<&str>, port: u16) -> PortState {
 ///
 /// 不用 `project.working_dir`：栈目录搬过位置后，仍在跑的容器带的是**旧路径**标签，
 /// 按路径过滤会漏掉自己。项目名跨路径稳定。
-pub fn compose_project_name(stack: &Stack, compose: &str, profile: &Profile) -> String {
+pub fn compose_project_name(stack: &Stack, compose: &str, schema: &Schema) -> String {
     let fallback = stack
         .root
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(profile.project_fallback);
+        .unwrap_or_else(|| schema.project_fallback.as_deref().unwrap_or("stack"));
     project_name_from(compose, fallback)
 }
 
@@ -1357,11 +1592,11 @@ fn project_name_from(compose: &str, fallback: &str) -> String {
 pub fn our_published_ports(
     stack: &Stack,
     compose: &str,
-    profile: &Profile,
+    schema: &Schema,
 ) -> Option<std::collections::HashSet<u16>> {
     let filter = format!(
         "label=com.docker.compose.project={}",
-        compose_project_name(stack, compose, profile)
+        compose_project_name(stack, compose, schema)
     );
     let (ok, stdout, _) = run_with_timeout(
         "docker",
@@ -1375,7 +1610,7 @@ pub fn our_published_ports(
 ///
 /// 必须排除**本栈自己**占着的端口：升级的 `localize` 阶段容器正在跑，
 /// 不排除就会每次误报。
-pub fn ports_available(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Finding> {
+pub fn ports_available(stack: &Stack, vars: &Vars, schema: &Schema) -> Vec<Finding> {
     const CODE: &str = "port.available";
     if !vars.ok() {
         return Vec::new();
@@ -1386,20 +1621,20 @@ pub fn ports_available(stack: &Stack, vars: &Vars, profile: &Profile) -> Vec<Fin
     let Ok(compose) = fs::read_to_string(&compose_path) else {
         return vec![Finding::warn(CODE, "读不到 compose，跳过端口检查", "")];
     };
-    let ours = our_published_ports(stack, &compose, profile);
-    ports_available_with(stack, vars, profile, &compose, ours.as_ref())
+    let ours = our_published_ports(stack, &compose, schema);
+    ports_available_with(stack, vars, schema, &compose, ours.as_ref())
 }
 
 /// 可注入「本栈已发布的端口」的版本：测试里不需要真的起 docker。
 pub fn ports_available_with(
     stack: &Stack,
     vars: &Vars,
-    profile: &Profile,
+    schema: &Schema,
     compose: &str,
     ours: Option<&std::collections::HashSet<u16>>,
 ) -> Vec<Finding> {
     const CODE: &str = "port.available";
-    let _ = (stack, profile);
+    let _ = (stack, schema);
     if !vars.ok() {
         return Vec::new();
     }
@@ -1542,7 +1777,129 @@ pub fn run_with_timeout(program: &str, args: &[&str], secs: u64) -> Option<(bool
     }
 }
 
-// ── 11. 镜像可达 ──────────────────────────────────────────────────────────
+// ── 11. 前置条件：localize 要用的命令 ──────────────────────────────────
+
+/// 守护进程（launchd / systemd / gwlinkd 派生）能保证的最低 `PATH`。
+pub const DAEMON_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// `prereq.toolchain`：localize 要用的命令是否两套 `PATH` 都找得到。
+///
+/// 看两份 `PATH`（结论不同）：
+/// 1. **当前进程的**（= 这次 flow 实际会用的）：缺了就**阻断**，后面必然失败；
+/// 2. **守护进程的最低 `PATH`**：交互式能过、这里过不了 → WARN 不阻断，
+///    因为「本机能跑、交给 gwlinkd 定时跑就炸」不该拦住开发机。
+///
+/// 加它的直接原因（2026-10-23 升级事故）：`init-gateway.sh` 在 `openssl x509 -ext` 上
+/// 静默退 1 —— 交互式 shell 的 PATH 里有 Homebrew 的 OpenSSL（支持 `-ext`），
+/// 而升级流程由 gwlinkd 派生，解析到的是 macOS 自带的 LibreSSL（**不支持**）。
+pub fn prereq_toolchain(schema: &Schema) -> Vec<Finding> {
+    const CODE: &str = "prereq.toolchain";
+    if schema.prereq.commands.is_empty() && schema.prereq.any_of.is_empty() {
+        return Vec::new(); // 契约没声明前置：不判（中心栈本机不跑这些脚本）
+    }
+
+    let inherited = std::env::var_os("PATH");
+    let missing_current = missing_commands(schema, inherited.as_deref());
+    let missing_daemon = missing_commands(schema, Some(std::ffi::OsStr::new(DAEMON_PATH)));
+    vec![toolchain_finding(
+        schema,
+        CODE,
+        &missing_current,
+        &missing_daemon,
+        inherited.is_some(),
+    )]
+}
+
+/// 在给定 `PATH` 里找可执行文件（不 spawn 子进程，便于单测）。
+pub fn which(command: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = (command, path);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = path?;
+        for dir in std::env::split_paths(path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(command);
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// 某份 `PATH` 下缺哪些必需命令（`any_of` 分组：每组至少有一样即可）。
+fn missing_commands(schema: &Schema, path: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let mut missing: Vec<String> = schema
+        .prereq
+        .commands
+        .iter()
+        .filter(|command| which(command, path).is_none())
+        .cloned()
+        .collect();
+    for group in &schema.prereq.any_of {
+        if !group.is_empty() && group.iter().all(|name| which(name, path).is_none()) {
+            missing.push(group.join("|"));
+        }
+    }
+    missing
+}
+
+/// 把两组「缺什么」折成一条 `Finding`（纯函数，单测直接喂结果）。
+fn toolchain_finding(
+    schema: &Schema,
+    code: &str,
+    missing_current: &[String],
+    missing_daemon: &[String],
+    has_inherited_path: bool,
+) -> Finding {
+    let wanted = declared_commands(schema).join("、");
+
+    // 当前 PATH 就缺 = 这次 flow 必然失败（不是「可能」）。
+    if has_inherited_path && !missing_current.is_empty() {
+        return Finding::fail(
+            code,
+            "localize 需要的命令在这台机器上不可用",
+            format!("当前 PATH 缺：{}", missing_current.join("、")),
+        )
+        .with_hint("装好并放进 PATH；升级流程由守护进程派生，**不会**读你的交互式 shell 配置");
+    }
+    // 交互式能过、守护进程的 PATH 过不了 = 现在能跑，哪天交给守护进程就炸。
+    if !missing_daemon.is_empty() {
+        return Finding::warn(
+            code,
+            "交互式能跑，但守护进程的 PATH 下缺命令",
+            format!(
+                "当前 PATH 齐全；缺的是守护进程的 PATH（{DAEMON_PATH}）：{}",
+                missing_daemon.join("、")
+            ),
+        )
+        .with_hint("把这些命令放到 /usr/bin，或固定进守护进程的 PATH");
+    }
+    Finding::ok(
+        code,
+        "localize 需要的命令齐备",
+        format!("{wanted}（当前 PATH 与守护进程的 PATH 都验过）"),
+    )
+}
+
+fn declared_commands(schema: &Schema) -> Vec<String> {
+    let mut out = schema.prereq.commands.clone();
+    for group in &schema.prereq.any_of {
+        out.push(group.join("|"));
+    }
+    out
+}
 
 /// 网络类错误（整个站点离线时会全部命中）—— 收敛成一条提示，不按镜像刷屏。
 pub fn looks_like_network_error(message: &str) -> bool {
@@ -1561,15 +1918,11 @@ pub fn looks_like_network_error(message: &str) -> bool {
     .iter()
     .any(|needle| lowered.contains(needle))
 }
+// ── 12. 镜像可达 ──────────────────────────────────────────────────────────
 
-pub fn image_reachable(
-    stack: &Stack,
-    vars: &Vars,
-    profile: &Profile,
-    offline: bool,
-) -> Vec<Finding> {
+pub fn image_reachable(stack: &Stack, vars: &Vars, schema: &Schema, offline: bool) -> Vec<Finding> {
     const CODE: &str = "image.reachable";
-    let _ = profile;
+    let _ = schema;
     if offline {
         return vec![Finding::ok(CODE, "跳过镜像可达检查（--offline）", "")];
     }
@@ -1736,6 +2089,243 @@ mod tests {
         assert_eq!(stdout.len(), 200_000);
     }
 
+    // ── TLS 叶证书（共享实现） ────────────────────────────────────────
+
+    const TEST_CERT: &str = include_str!("../tests/fixtures/test-server-cert.pem");
+
+    fn tls_stack(name: &str, schema_yaml: &str) -> Stack {
+        let dir = std::env::temp_dir().join(format!("wist-core-tls-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sys/setting")).expect("mkdir");
+        std::fs::write(
+            dir.join(crate::schema::SCHEMA),
+            format!("version: 1\n{schema_yaml}\n"),
+        )
+        .expect("write schema");
+        Stack::new(&dir)
+    }
+
+    fn tls_schema(stack: &Stack) -> Schema {
+        crate::schema::load(stack).expect("schema")
+    }
+
+    #[test]
+    fn tls_without_cert_or_cert_from_is_a_contract_warning() {
+        // 契约自相矛盾：不能报成「叶证书不存在」（那是把作者的错误指向现场）。
+        let stack = tls_stack("no-source", "tls: { cert: null, cert_from: null }");
+        let finding = tls_certificate(&stack, &vars_of(&[]), &tls_schema(&stack));
+        assert_eq!(finding[0].status, crate::Status::Warn, "{finding:#?}");
+        assert!(
+            finding[0].title.contains("cert_from"),
+            "{}",
+            finding[0].title
+        );
+    }
+
+    #[test]
+    fn tls_cert_from_a_missing_config_key_is_a_warning() {
+        let stack = tls_stack(
+            "no-key",
+            "tls: { cert_from: { file: configs/x.toml, section: server, key: tls_cert_file } }",
+        );
+        std::fs::create_dir_all(stack.at("configs")).expect("mkdir");
+        std::fs::write(stack.at("configs/x.toml"), "[server]\nother = 1\n").expect("write");
+        let finding = tls_certificate(&stack, &vars_of(&[]), &tls_schema(&stack));
+        assert_eq!(finding[0].status, crate::Status::Warn, "{finding:#?}");
+        assert!(
+            finding[0].title.contains("读不到证书路径配置"),
+            "{}",
+            finding[0].title
+        );
+        assert!(finding[0].detail.contains("tls_cert_file"), "{finding:#?}");
+    }
+
+    #[test]
+    fn tls_fixed_cert_reports_the_missing_path() {
+        let stack = tls_stack("missing-cert", "tls: { cert: identity/center/server.crt }");
+        let finding = tls_certificate(&stack, &vars_of(&[]), &tls_schema(&stack));
+        assert_eq!(finding[0].status, crate::Status::Fail, "{finding:#?}");
+        assert!(finding[0].blocking, "证书没了必须拦住部署");
+        assert!(
+            finding[0].detail.contains("identity/center/server.crt"),
+            "{}",
+            finding[0].detail
+        );
+    }
+
+    #[test]
+    fn tls_search_templates_map_config_paths_back_to_the_host() {
+        // 容器内 `/config/identity/x` ↔ 宿主 `identity/<栈>/x`：靠 `{rest}` 模板。
+        let stack = tls_stack(
+            "config-path",
+            "tls: { cert_from: { file: configs/x.toml, section: server, key: tls_cert_file }, search: ['{}', 'configs/gateway/{}', 'identity/gateway/{rest}'] }\ndomains: [WEB_DOMAIN]",
+        );
+        std::fs::create_dir_all(stack.at("configs")).expect("mkdir");
+        std::fs::write(
+            stack.at("configs/x.toml"),
+            "[server]\ntls_cert_file = \"/config/identity/public/admin-tls.crt.pem\"\n",
+        )
+        .expect("write");
+        std::fs::create_dir_all(stack.at("identity/gateway/public")).expect("mkdir");
+        std::fs::write(
+            stack.at("identity/gateway/public/admin-tls.crt.pem"),
+            TEST_CERT,
+        )
+        .expect("write cert");
+
+        let finding = tls_certificate(
+            &stack,
+            &vars_of(&[("WEB_DOMAIN", "center.test")]),
+            &tls_schema(&stack),
+        );
+        assert_eq!(finding[0].status, crate::Status::Ok, "{finding:#?}");
+    }
+
+    #[test]
+    fn tls_san_check_covers_every_san_domain_and_skips_the_rest() {
+        let stack = tls_stack(
+            "san",
+            "tls: { cert: identity/server.crt }\ndomains:\n  - { label: Web, var: WEB_DOMAIN }\n  - { label: 开放面, var: OPEN_DOMAIN, san: false }\n  - { label: 网关面, var: API_DOMAIN, derive: { from: WEB_DOMAIN, pattern: 'api.{}' } }",
+        );
+        std::fs::create_dir_all(stack.at("identity")).expect("mkdir");
+        std::fs::write(stack.at("identity/server.crt"), TEST_CERT).expect("write cert");
+        let schema = tls_schema(&stack);
+
+        // `api.center.test` 不在 SAN 里（证书只有 center.test / api.test / *.wild.test）。
+        let fail = tls_certificate(
+            &stack,
+            &vars_of(&[
+                ("WEB_DOMAIN", "center.test"),
+                ("API_DOMAIN", "api.center.test"),
+            ]),
+            &schema,
+        );
+        assert_eq!(fail[0].status, crate::Status::Fail, "{fail:#?}");
+        assert!(
+            fail[0].detail.contains("网关面=api.center.test"),
+            "{fail:#?}"
+        );
+
+        // 开放面标了 `san: false`：不在 SAN 里也不该报。
+        let ok = tls_certificate(
+            &stack,
+            &vars_of(&[
+                ("WEB_DOMAIN", "center.test"),
+                ("API_DOMAIN", "api.test"),
+                ("OPEN_DOMAIN", "nat.example.net"),
+            ]),
+            &schema,
+        );
+        assert_eq!(ok[0].status, crate::Status::Ok, "{ok:#?}");
+    }
+
+    #[test]
+    fn expected_public_url_needs_a_port_instead_of_guessing_443() {
+        let domains = [DomainEntry::Var("WEB_DOMAIN".into())];
+        let mut spec = public_url_spec();
+        spec.port_var = "NO_SUCH_PORT_VAR".into();
+        spec.default_port = None;
+        // 端口未知 → 不算（否则会拿一个缺端口的 URL 去和现场态比，变成假告警）。
+        assert_eq!(
+            expected_public_url(&vars_of(&[("WEB_DOMAIN", "web.test")]), &domains, &spec),
+            None
+        );
+    }
+
+    // ── 前置条件（toolchain） ──────────────────────────────────────────
+
+    fn schema_with_prereq(yaml: &str) -> Schema {
+        serde_yaml::from_str(&format!("version: 1\nprereq: {yaml}\n")).expect("prereq 解析")
+    }
+
+    #[test]
+    fn toolchain_is_skipped_when_the_contract_declares_nothing() {
+        // 中心栈本机不跑这些脚本，不声明前置 —— 不能凭空报一条「命令齐备」。
+        assert!(prereq_toolchain(&Schema::default()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_passes_for_commands_that_exist_and_fails_for_one_that_does_not() {
+        let ok = prereq_toolchain(&schema_with_prereq("{ commands: [sh] }"));
+        assert_eq!(ok[0].status, crate::Status::Ok, "{ok:#?}");
+
+        let bad = prereq_toolchain(&schema_with_prereq(
+            "{ commands: [wist-stackcheck-no-such-command] }",
+        ));
+        assert_eq!(bad[0].status, crate::Status::Fail, "{bad:#?}");
+        assert!(bad[0].blocking);
+        assert!(
+            bad[0].detail.contains("no-such-command"),
+            "{}",
+            bad[0].detail
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_of_group_only_needs_one_of_its_commands() {
+        let finding = prereq_toolchain(&schema_with_prereq(
+            "{ any_of: [[wist-stackcheck-nope, sh]] }",
+        ));
+        assert_eq!(finding[0].status, crate::Status::Ok, "{finding:#?}");
+        assert!(finding[0].detail.contains("wist-stackcheck-nope|sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_commands_reports_a_whole_any_of_group_as_one_item() {
+        let dir = std::env::temp_dir().join(format!("wist-core-prereq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = Some(dir.as_os_str());
+        let schema = schema_with_prereq("{ commands: [openssl], any_of: [[sha256sum, shasum]] }");
+
+        let missing = missing_commands(&schema, path);
+        assert!(missing.contains(&"openssl".to_string()), "{missing:?}");
+        assert!(
+            missing.contains(&"sha256sum|shasum".to_string()),
+            "{missing:?}"
+        );
+
+        // 有一条 sha256 工具就不再报那个合成项。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shasum = dir.join("shasum");
+            std::fs::write(&shasum, "").expect("write");
+            std::fs::set_permissions(&shasum, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let missing = missing_commands(&schema, path);
+        assert!(
+            !missing.contains(&"sha256sum|shasum".to_string()),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn toolchain_blocks_on_the_current_path_but_only_warns_on_the_daemon_path() {
+        let schema = schema_with_prereq("{ commands: [openssl] }");
+        let missing = vec!["openssl".to_string()];
+
+        // 当前 PATH 就缺 → 阻断（后面必然失败）。
+        let blocked = toolchain_finding(&schema, "prereq.toolchain", &missing, &missing, true);
+        assert_eq!(blocked.status, crate::Status::Fail);
+        assert!(blocked.blocking);
+        assert!(blocked.detail.contains("openssl"), "{}", blocked.detail);
+
+        // 只在守护进程的 PATH 下缺 → 只 WARN（开发机不该被拦住）。
+        let warned = toolchain_finding(&schema, "prereq.toolchain", &[], &missing, true);
+        assert_eq!(warned.status, crate::Status::Warn);
+        assert!(!warned.blocking);
+        assert!(warned.detail.contains(DAEMON_PATH), "{}", warned.detail);
+
+        // 两套 PATH 都齐全 → OK。
+        let fine = toolchain_finding(&schema, "prereq.toolchain", &[], &[], true);
+        assert_eq!(fine.status, crate::Status::Ok);
+    }
+
     // ── compose 端口解析 ────────────────────────────────────────────────
 
     #[test]
@@ -1860,7 +2450,7 @@ services:
 
     // ── 域名层（数据在 `sys/setting/schema.yml`，不在 Profile） ──────────────
 
-    use crate::profile::PublicUrlSpec;
+    use crate::schema::PublicUrlSpec;
     use crate::schema::{Derive, Domain, DomainEntry};
     use std::collections::BTreeMap;
 
@@ -1938,13 +2528,13 @@ services:
 
     fn public_url_spec() -> PublicUrlSpec {
         PublicUrlSpec {
-            main_config: "configs/center/wist-center.toml",
-            declaration: "identity/center/wist-center-pub.toml",
-            env: "identity/center/.env",
-            env_var: "CENTER_PUBLIC_URL",
-            port_var: "API_PORT",
-            default_port: "3100",
-            host_var: "WEB_DOMAIN",
+            main_config: "configs/center/wist-center.toml".into(),
+            declaration: "identity/center/wist-center-pub.toml".into(),
+            env: "identity/center/.env".into(),
+            env_var: "CENTER_PUBLIC_URL".into(),
+            port_var: "API_PORT".into(),
+            default_port: Some("3100".into()),
+            host_var: "WEB_DOMAIN".into(),
         }
     }
 

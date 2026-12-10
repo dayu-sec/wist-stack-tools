@@ -4,6 +4,37 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-10
+
+**`Profile` 没了：栈结构也是数据。**
+
+### Changed
+
+- **`Profile` / `profile.rs` removed.** Everything it carried (render pairs, placeholder files,
+  secret files, identity files, private-key roots, mount specs, `public_url`, the db initdb
+  script, the project-name fallback) is now declared in `sys/setting/schema.yml`, so a stack's
+  crate holds no path constants at all. Check functions take `&Schema` instead of `&Profile`.
+  Every section is optional and defaults to empty: a stack that declares nothing simply gets
+  those checks skipped (they no longer report a green "checked 0 files").
+- **`tls.san_covers_domain` unified.** center and gateway each had their own implementation and
+  they had already diverged (gateway only checked `WEB_DOMAIN`, ignoring the Git Proxy name that
+  `init-center.sh` puts in the *center's* certificate). One implementation now reads
+  `tls: { cert | cert_from, search, hint }` and checks every domain marked `san: true`:
+  - `cert` — fixed path relative to the stack root;
+  - `cert_from` — read the path out of a rendered config (`file` / `section` / `key`);
+  - `search` — candidate templates for a relative path, `{}` = as written, `{rest}` = with a
+    leading `identity/` stripped (container `/config/identity/x` ↔ host `identity/<stack>/x`).
+- **`prereq.toolchain` moved in and made data-driven**: `prereq.commands` (must exist) and
+  `prereq.any_of` (each group needs at least one, e.g. `[[sha256sum, shasum]]`). The two-path
+  verdict (current `PATH` blocks, daemon `PATH` only warns) is unchanged.
+
+### Added
+
+- 8 more tests (79 → 87): stack-structure sections parse with short forms and reject typos,
+  `missing:` only accepts skip/warn/fail, the TLS check's candidate resolution (fixed path,
+  config path, `/config/...` remap), and the toolchain verdicts (skip when undeclared, block on
+  the current PATH, warn on the daemon PATH, `any_of` needs one).
+
 ## [0.2.1] - 2026-12-10
 
 ### Fixed

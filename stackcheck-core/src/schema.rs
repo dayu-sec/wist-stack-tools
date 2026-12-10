@@ -1,7 +1,9 @@
-//! 变量契约（`sys/setting/schema.yml`）：**判据数据**，每个栈一份。
+//! 变量契约与判据数据（`sys/setting/schema.yml`）：**每个栈一份，全在数据里**。
 //!
-//! 设计：判据的**逻辑**在 [`crate::values`] / [`crate::net`]，**数据**在这里 ——
-//! 所以同一个引擎能给 center / gateway / ingest 各用一份 schema，而不必各抄一遍代码。
+//! 设计：判据的**逻辑**在 [`crate::checks`] / [`crate::values`] / [`crate::net`]，
+//! **数据**在这里 —— 路径、变量名、挂载对、渲染对、身份文件、TLS 面、域名清单。
+//! 所以同一个引擎能给 center / gateway / ingest 各用一份 schema，而不必各抄一遍代码，
+//! 也不必有 `profile.rs` 这种「Rust 里再写一遍路径」的中间层。
 //!
 //! 三条纪律（也写在文件头上）：
 //! 1. 不写任何现场值（地址 / 口令 / 主机名）；
@@ -17,6 +19,16 @@ use crate::Stack;
 
 /// 变量契约的位置（相对栈根，所有栈一致）。
 pub const SCHEMA: &str = "sys/setting/schema.yml";
+
+/// 占位值模式（渲染产物里出现这些 = 现场没填）。
+pub const PLACEHOLDER_PATTERNS: &[&str] =
+    &["example.com", "warpinsight.example", "CHANGEME", "changeme"];
+
+fn yes() -> bool {
+    true
+}
+
+// ── 面 / 域名 ────────────────────────────────────────────────────────────────
 
 /// 契约里描述的一个「面」：宿主端口变量（+ 可选的绑定变量）。
 ///
@@ -90,10 +102,6 @@ pub struct Derive {
     pub pattern: String,
 }
 
-fn yes() -> bool {
-    true
-}
-
 impl DomainEntry {
     pub fn var(&self) -> &str {
         match self {
@@ -125,10 +133,242 @@ impl DomainEntry {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// `exposure.public_surface` 的输入：哪一对变量代表「对外反代」。
+///
+/// 之前这个判定把 `WEB_BIND_IP` 硬编码在引擎里 —— 把栈的数据写进公共引擎，
+/// 换个栈（变量叫 `WEB_BIND` / 没有 web 面）就悄悄不成立。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSurface {
+    /// 绑定地址变量（`0.0.0.0` / `::` = 全部网卡）。
+    pub bind: String,
+    /// 输出里用的人读名；缺省 = 变量名。
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl PublicSurface {
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.bind)
+    }
+}
+
+// ── 栈结构：渲染对 / 占位值 / 密钥 / 身份 / 挂载 / public_url / TLS ──────────
+
+/// 渲染产物 ↔ 值文件（或模板）。产物 mtime 早于来源 = 改了值没重渲。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderPair {
+    pub code: String,
+    pub rendered: String,
+    pub source: String,
+}
+
+/// 文件缺失时的处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Missing {
+    /// 未生成（例如尚未 localize）：不报。
+    #[default]
+    Skip,
+    /// 该有但没有：WARN。
+    Warn,
+    /// 缺了就会坏：FAIL。
+    Fail,
+}
+
+/// 不该对其他用户开放的文件（含口令 / token）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretFile {
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub missing: Missing,
+    /// 命中（缺文件 / world 位）时是否阻断部署。安全类问题通常阻断；配置文件仅提示。
+    #[serde(default = "yes")]
+    pub blocking: bool,
+}
+
+impl SecretFile {
+    pub fn label(&self) -> &str {
+        if self.label.is_empty() {
+            &self.path
+        } else {
+            &self.label
+        }
+    }
+}
+
+/// 站点身份材料。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityFile {
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
+    /// 缺失是否阻断部署：叶证书/私钥/信任根会直接坏；CA 私钥与 CA-G 只影响以后的操作。
+    #[serde(default = "yes")]
+    pub blocking: bool,
+}
+
+impl IdentityFile {
+    pub fn label(&self) -> &str {
+        if self.label.is_empty() {
+            &self.path
+        } else {
+            &self.label
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountKind {
+    File,
+    Dir,
+    /// 宿主 socket（由 docker 守护进程创建）：落点不存在是正常的，不判存在性。
+    Socket,
+}
+
+/// compose bind 挂载 ↔ 变量 ↔ 实际落点。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountSpec {
+    /// compose 里**字面**出现的源（含 `${VAR}`），例如 `${CENTER_CONFIG_DIR}/wist-center.toml`。
+    pub source: String,
+    /// 容器内目标路径。
+    pub target: String,
+    /// localize 实际写入 / 创建的宿主路径（相对栈根）。
+    pub expected_host: String,
+    #[serde(default = "default_mount_kind")]
+    pub kind: MountKind,
+}
+
+fn default_mount_kind() -> MountKind {
+    MountKind::Dir
+}
+
+/// 现场态 `public_url`：声明（只写 `${VAR}`）、值（`.env`）、主配置（不得重复定义）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicUrlSpec {
+    pub main_config: String,
+    pub declaration: String,
+    pub env: String,
+    pub env_var: String,
+    pub port_var: String,
+    #[serde(default)]
+    pub default_port: Option<String>,
+    /// 期望 URL 用的域名变量（通常是网关面域名）。
+    pub host_var: String,
+}
+
+/// 数据库建表脚本（`db-schema` 每次 start 都读它）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub initdb: String,
+}
+
+/// TLS 面：叶证书在哪、从哪个配置键读。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    /// 固定路径（相对栈根）。与 `cert_from` 二选一。
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// 从渲染出来的配置里读证书路径（现场改过配置也跟得上）。
+    #[serde(default)]
+    pub cert_from: Option<CertFrom>,
+    /// 相对路径的候选模板（`{}` = 配置里的原值，`{rest}` = 去掉开头 `identity/`）。
+    #[serde(default)]
+    pub search: Vec<String>,
+    /// 重签提示（各栈签发脚本不同）。
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+impl Tls {
+    /// 证书是固定的还是从配置读的（两者都没写 = 这条判据不跑）。
+    pub fn configured(&self) -> bool {
+        self.cert.is_some() || self.cert_from.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertFrom {
+    /// 相对栈根的配置文件。
+    pub file: String,
+    /// 段名（`None` = 文档根也试）。
+    #[serde(default)]
+    pub section: Option<String>,
+    pub key: String,
+}
+
+/// 前置条件：需要哪些命令 / 要不要探 docker。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prereq {
+    /// 必须能在 PATH 找到的命令（空 = 不判）。
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// 任选其一即可的分组，例如 `[[sha256sum, shasum]]`（每组至少存在一样）。
+    #[serde(default)]
+    pub any_of: Vec<Vec<String>>,
+    /// 要不要判 compose 的 bind 挂载与容器 gid 是否对得上（`gops sys perms` 那一套）。
+    #[serde(default)]
+    pub container_gid: bool,
+}
+
+// ── 契约本体 ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     pub version: u32,
+
+    // ── 栈结构（原 `Profile` 的字段，现在全是数据）─────────────────────────
+    /// 包名 / compose 项目名回落值。
+    #[serde(default)]
+    pub project_fallback: Option<String>,
+    /// 渲染产物 ↔ 值文件。
+    #[serde(default)]
+    pub render_pairs: Vec<RenderPair>,
+    /// 渲染产物里不该出现占位值的文件。
+    #[serde(default)]
+    pub placeholder_files: Vec<String>,
+    /// 占位值模式；空 = 用 [`PLACEHOLDER_PATTERNS`]。
+    #[serde(default)]
+    pub placeholder_patterns: Vec<String>,
+    /// 含凭据、不该对其他用户开放的文件。
+    #[serde(default)]
+    pub secret_files: Vec<SecretFile>,
+    /// 私钥扫描的根目录（按内容识别）。
+    #[serde(default)]
+    pub private_key_roots: Vec<String>,
+    /// 站点身份材料（证书 / 私钥 / CA）。
+    #[serde(default)]
+    pub identity_files: Vec<IdentityFile>,
+    /// compose bind 挂载 ↔ 变量 ↔ 落点。
+    #[serde(default)]
+    pub mounts: Vec<MountSpec>,
+    /// 数据库建表脚本。
+    #[serde(default)]
+    pub database: Option<Database>,
+    /// 现场态 `public_url`。
+    #[serde(default)]
+    pub public_url: Option<PublicUrlSpec>,
+    /// TLS 面。
+    #[serde(default)]
+    pub tls: Option<Tls>,
+    /// 前置条件。
+    #[serde(default)]
+    pub prereq: Prereq,
+
+    // ── 变量契约 ────────────────────────────────────────────────────────
     #[serde(default)]
     pub site_required: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -143,7 +383,7 @@ pub struct Schema {
     /// 对外域名（解析不到 = 对端连不上）。
     ///
     /// **域名清单只在这里写一份** —— 端口冲突看 `faces`，SAN 覆盖与占位值看这里，
-    /// 别在 `StackProfile` 的 Rust 常量里再抄一遍（两份必然分叉）。
+    /// 别在 Rust 常量里再抄一遍（两份必然分叉）。
     #[serde(default)]
     pub domains: Vec<DomainEntry>,
     /// cred 接入材料（`cred_role_any` 谓词读它）；没有 cred 的栈不写。
@@ -214,25 +454,17 @@ impl Schema {
     pub fn san_domains(&self) -> impl Iterator<Item = &DomainEntry> {
         self.domains.iter().filter(|entry| entry.san())
     }
-}
 
-/// `exposure.public_surface` 的输入：哪一对变量代表「对外反代」。
-///
-/// 之前这个判定把 `WEB_BIND_IP` 硬编码在引擎里 —— 把栈的数据写进公共引擎，
-/// 换个栈（变量叫 `WEB_BIND` / 没有 web 面）就悄悄不成立。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicSurface {
-    /// 绑定地址变量（`0.0.0.0` / `::` = 全部网卡）。
-    pub bind: String,
-    /// 输出里用的人读名；缺省 = 变量名。
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-impl PublicSurface {
-    pub fn label(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.bind)
+    /// 占位值模式（没有就回落到内置那几条）。
+    pub fn placeholders(&self) -> Vec<&str> {
+        if self.placeholder_patterns.is_empty() {
+            PLACEHOLDER_PATTERNS.to_vec()
+        } else {
+            self.placeholder_patterns
+                .iter()
+                .map(String::as_str)
+                .collect()
+        }
     }
 }
 
@@ -331,5 +563,70 @@ domains:
         // 缺文件 / YAML 坏了也不能“静默当成空契约”。
         let missing = Stack::new(std::env::temp_dir().join("wist-core-schema-none"));
         assert!(load(&missing).is_err());
+    }
+
+    // ── 栈结构（原 `Profile`） ────────────────────────────────────────
+
+    #[test]
+    fn stack_structure_sections_parse() {
+        let schema = parse(
+            "\
+version: 1
+project_fallback: demo-stack
+render_pairs:
+  - { code: render.freshness.web, rendered: configs/web/nginx.conf, source: configs/web/nginx.value.json }
+placeholder_files: [configs/web/nginx.conf]
+secret_files:
+  - { path: .wist/sec-value.yml, label: 栈根密钥 }
+private_key_roots: [identity]
+identity_files:
+  - { path: identity/ca.pem, blocking: false }
+mounts:
+  - { source: '${WEB_CONF}', target: /etc/nginx/nginx.conf, expected_host: configs/web/nginx.conf, kind: file }
+database: { initdb: sys/db/initdb/01_schema.sql }
+public_url:
+  main_config: configs/center/wist-center.toml
+  declaration: identity/center/wist-center-pub.toml
+  env: identity/center/.env
+  env_var: CENTER_PUBLIC_URL
+  port_var: CENTER_API_HOST_PORT
+  host_var: API_WGC_DOMAIN
+tls: { cert: identity/center/server.crt, hint: 跑一次 localize }
+prereq: { commands: [bash, openssl], any_of: [[sha256sum, shasum]] }
+",
+        );
+        assert_eq!(schema.project_fallback.as_deref(), Some("demo-stack"));
+        assert_eq!(schema.render_pairs.len(), 1);
+        assert_eq!(schema.render_pairs[0].code, "render.freshness.web");
+        // `missing` / `blocking` 有缺省：写法可以很短。
+        assert_eq!(schema.secret_files[0].missing, Missing::Skip);
+        assert!(schema.secret_files[0].blocking);
+        assert!(!schema.identity_files[0].blocking);
+        assert_eq!(schema.mounts[0].kind, MountKind::File);
+        assert_eq!(
+            schema.database.as_ref().map(|db| db.initdb.as_str()),
+            Some("sys/db/initdb/01_schema.sql")
+        );
+        assert!(schema.tls.as_ref().is_some_and(Tls::configured));
+        assert_eq!(schema.prereq.commands, ["bash", "openssl"]);
+        assert!(schema.prereq.any_of.iter().any(|group| group.len() == 2));
+        assert!(!schema.prereq.container_gid, "没写就是关");
+    }
+
+    #[test]
+    fn unknown_stack_structure_keys_are_rejected() {
+        // 「路径写错」在 YAML 里表现为拼错字段名 —— 静默忽略等于那条规则不存在。
+        let err = serde_yaml::from_str::<Schema>("version: 1\nrender_pair: []\n")
+            .expect_err("拼错必须拒");
+        assert!(err.to_string().contains("render_pair"), "{err}");
+    }
+
+    #[test]
+    fn missing_with_an_unknown_word_is_rejected() {
+        let err = serde_yaml::from_str::<Schema>(
+            "version: 1\nsecret_files:\n  - { path: a, missing: failure }\n",
+        )
+        .expect_err("missing 只认 skip/warn/fail");
+        assert!(err.to_string().contains("failure"), "{err}");
     }
 }
