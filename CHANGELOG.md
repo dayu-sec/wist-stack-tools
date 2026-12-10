@@ -4,6 +4,27 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- **Variables contract (`sys/setting/schema.yml`) and its checks** — `values.*`: key names
+  (typos / retired names with rename hints), `site_required` placeholders, `default_secret`,
+  cross-variable `relations` (fixed predicates: `var_present` / `one_of_present` /
+  `var_equals` / `files` / `cred_role_any`), plus contract self-checks (`values.schema_refs`,
+  `values.undeclared`). Data lives per stack; logic lives here, so center / gateway / ingest
+  each contribute one schema file instead of a copy of the code.
+- **Deploy stamp checks** (`stamp.matches` / `stamp.applied`): disk vs `.run/deploy.json`,
+  and "content changed after the containers started". The stamp file itself is written by the
+  stack's `scripts/deploy-stamp.sh` (single source for the file list + digest).
+- **Port / DNS checks**: `port.unique` (same host port on overlapping binds) and `dns.face`
+  (outbound domains resolve; opt-in because it needs the network).
+
+### Changed
+
+- `Profile` is unchanged, but stacks now also ship `sys/setting/schema.yml`; `port.unique` /
+  `dns.face` read their faces and domains from it.
+
 ## [0.1.5] - 2026-11-05
 
 ### Fixed

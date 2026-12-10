@@ -15,7 +15,11 @@ use std::path::PathBuf;
 
 pub mod checks;
 pub mod cli;
+pub mod net;
 pub mod profile;
+pub mod schema;
+pub mod stamp;
+pub mod values;
 pub mod x509;
 
 /// 单条检查的结论等级。`Ord` 用于取「最差」（`Fail > Warn > Ok`）。

@@ -3,10 +3,15 @@
 跨栈共享工具。当前包含：
 
 - **`stackcheck-core`**：`wist-stackcheck` 的共享引擎（Flow Result v1、CLI、profile 类型、
-  compose / 端口 / 镜像 / x509 解析、通用判据）。
+  compose / 端口 / 镜像 / x509 解析、通用判据），并包含三组**数据驱动**的判据：
+  - `values`：现场变量的键名 / 必改项 / 跨变量关系 + 契约自检 —— 数据在各栈的
+    `sys/setting/schema.yml`；
+  - `stamp`：部署指纹（磁盘 vs `.run/deploy.json`、内容变过是否重启）；
+  - `net`：`port.unique` / `dns.face` —— 面与域名也来自 schema。
 
 `wist-gateway-stack` 与 `wist-center-stack` 各自保留：
 - 一份 `StackProfile`（路径 / 变量 / 渲染对 / 身份文件）；
+- 一份 `sys/setting/schema.yml`（本栈的变量契约与面/域名数据）；
 - 少量栈专属判据；
 - 薄 `main.rs`。
 

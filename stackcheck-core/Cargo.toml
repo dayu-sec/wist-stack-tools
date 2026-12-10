@@ -1,6 +1,6 @@
 [package]
 name = "wist-stackcheck-core"
-version = "0.1.5" #@gxl:set(version)
+version = "0.2.0" #@gxl:set(version)
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,10 @@ keywords = ["stack", "configuration", "diagnostics", "wist"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 变量契约（`sys/setting/schema.yml`）：每个栈一份数据，逻辑在本 crate。
+serde_yaml = "0.9"
 toml = "0.8"
 # 证书 SAN / 有效期解析：只读 PEM，不验签（验签是 openssl / 客户端的事）。
 x509-parser = "0.16"
