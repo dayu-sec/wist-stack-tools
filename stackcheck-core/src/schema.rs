@@ -389,6 +389,13 @@ pub struct Schema {
     /// cred 接入材料（`cred_role_any` 谓词读它）；没有 cred 的栈不写。
     #[serde(default)]
     pub cred_toml: Option<String>,
+    /// `cred.toml` **没写 `roles` 键**时，验证方运行期的默认角色。
+    ///
+    /// 运行期默认值是各服务自己定的（center 0.41+ = `admin` + `api`），共享引擎猜不出来；
+    /// 所以由栈在契约里声明。不写 = 文件里没有 `roles` 就按失败报（不默默放行）。
+    /// 显式写 `roles = []` **不**走这个回落 —— 那是“一个角色都不认”的真实配置。
+    #[serde(default)]
+    pub cred_role_defaults: Vec<String>,
     /// 反向代理面：`bind` 绑全部网卡 ⇒ 管理面 API 被反代到公网（`exposure.public_surface`）。
     /// 没写就不判（没有这个概念的行为）。
     #[serde(default)]

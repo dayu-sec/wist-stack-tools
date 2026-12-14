@@ -643,8 +643,10 @@ fn require_violations(
             ));
         } else {
             match cred_roles(stack, path) {
-                Some(have) if have.iter().any(|role| require.cred_role_any.contains(role)) => {}
-                Some(have) => out.push(format!(
+                None => out.push(format!("缺 {path}（先跑 wist-cred 的接入命令）")),
+                Some(CredRoles::Listed(have))
+                    if have.iter().any(|role| require.cred_role_any.contains(role)) => {}
+                Some(CredRoles::Listed(have)) => out.push(format!(
                     "{path} 的 roles 需含 {}（现在是 {}）",
                     require.cred_role_any.join(" / "),
                     if have.is_empty() {
@@ -653,7 +655,28 @@ fn require_violations(
                         have.join(",")
                     }
                 )),
-                None => out.push(format!("缺 {path}（先跑 wist-cred 的接入命令）")),
+                Some(CredRoles::MissingKey) => {
+                    // 文件里没有 `roles` 键：运行期会用验证方的默认角色。
+                    // 默认值只由栈声明（契约不能替服务猜）；没声明就如实报“判不了”。
+                    let defaults = &schema.cred_role_defaults;
+                    if defaults
+                        .iter()
+                        .any(|role| require.cred_role_any.contains(role))
+                    {
+                        // 运行期默认角色满足要求。
+                    } else if defaults.is_empty() {
+                        out.push(format!(
+                            "{path} 没写 roles，{SCHEMA} 也没配 `cred_role_defaults` —— \
+                             无法判断运行期默认角色"
+                        ));
+                    } else {
+                        out.push(format!(
+                            "{path} 没写 roles（运行期默认 {}），需含 {}",
+                            defaults.join(","),
+                            require.cred_role_any.join(" / ")
+                        ));
+                    }
+                }
             }
         }
     }
@@ -661,8 +684,18 @@ fn require_violations(
     out
 }
 
+/// `cred.toml` 里的 roles 事实。
+///
+/// 必须区分「没有 `roles` 键」与「显式写了空数组」：前者运行期会用默认角色，
+/// 后者是真实配置（一个角色都不认），不能被默认值悄悄救回来。
+#[derive(Debug, PartialEq, Eq)]
+enum CredRoles {
+    MissingKey,
+    Listed(Vec<String>),
+}
+
 /// 从 `cred.toml` 读本机可验角色（机器写的事实；只读 `roles` 一行）。
-fn cred_roles(stack: &Stack, path: &str) -> Option<Vec<String>> {
+fn cred_roles(stack: &Stack, path: &str) -> Option<CredRoles> {
     let text = fs::read_to_string(stack.at(path)).ok()?;
     for line in text.lines() {
         let line = line.trim();
@@ -690,9 +723,11 @@ fn cred_roles(stack: &Stack, path: &str) -> Option<Vec<String>> {
                 roles.push(role.to_string());
             }
         }
-        return Some(roles);
+        return Some(CredRoles::Listed(roles));
     }
-    Some(Vec::new())
+    // 文件在、但没有 `roles` 键（接入脚本可能只留了注释，或还没上报角色）：
+    // 交给调用方按 `cred_role_defaults` 回落，而不是在这里当成“空角色”。
+    Some(CredRoles::MissingKey)
 }
 
 #[cfg(test)]
@@ -716,6 +751,7 @@ relations:
       one_of_present: [CENTER_OPEN_DOMAIN, CENTER_OPEN_PUBLIC_URL]
       cred_role_any: [api, investigation:run]
 cred_toml: identity/center/cred/cred.toml
+cred_role_defaults: [admin, api]
 public_surface: { bind: WEB_BIND_IP, label: Web }
 "#;
 
@@ -988,13 +1024,17 @@ system:
         .expect("write");
         let stack = Stack::new(&root);
         let roles = cred_roles(&stack, "identity/center/cred/cred.toml").expect("读得到");
-        assert_eq!(roles, ["admin", "api"]);
+        assert_eq!(
+            roles,
+            CredRoles::Listed(vec!["admin".to_string(), "api".to_string()])
+        );
         assert_eq!(cred_roles(&stack, "identity/center/cred/nope.toml"), None);
     }
 
     #[test]
-    fn cred_roles_without_the_key_is_an_empty_list_not_an_error() {
-        // 文件在、但还没有 `roles` 行（接入命令跑了一半）：要报「空」，不是「缺文件」。
+    fn cred_roles_without_the_key_is_missing_not_empty() {
+        // 文件在、但还没有 `roles` 行（接入命令跑了一半，只留了注释）：
+        // 这是「没有键」而不是「显式空数组」—— 运行期会用服务自己的默认角色。
         let root = tmp("cred-empty");
         fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
         fs::write(
@@ -1005,7 +1045,79 @@ system:
         let stack = Stack::new(&root);
         assert_eq!(
             cred_roles(&stack, "identity/center/cred/cred.toml"),
-            Some(Vec::new())
+            Some(CredRoles::MissingKey)
+        );
+    }
+
+    #[test]
+    fn cred_roles_fall_back_to_the_declared_runtime_defaults() {
+        // 现场真实形态：cred.toml 里 roles 还是注释（签发后没重跑接入），
+        // 但 center 运行期的默认 known_roles 是 admin + api —— 不能把这种现场判成失败。
+        let root = tmp("cred-default-roles");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
+        fs::write(
+            root.join("identity/center/cred/cred.toml"),
+            "# roles = [\"admin\", \"read\"]\n[verify]\naudience = \"wist-center\"\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let vars = vars_of(&[
+            ("CENTER_OPEN_ADDR", "0.0.0.0:3104"),
+            ("CREDENTIALS_ENABLED", "true"),
+            ("CENTER_OPEN_DOMAIN", "api.example.com"),
+        ]);
+        let findings = group(&stack, &vars);
+        let relation = find(&findings, "values.implies");
+        assert_eq!(relation.status, crate::Status::Ok, "{relation:#?}");
+    }
+
+    #[test]
+    fn explicit_empty_roles_do_not_fall_back() {
+        // `roles = []` 是显式配置（一个都不认），不能被默认值悄悄救回来。
+        let root = tmp("cred-explicit-empty");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
+        fs::write(
+            root.join("identity/center/cred/cred.toml"),
+            "roles = []\n[verify]\naudience = \"wist-center\"\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let vars = vars_of(&[
+            ("CENTER_OPEN_ADDR", "0.0.0.0:3104"),
+            ("CREDENTIALS_ENABLED", "true"),
+            ("CENTER_OPEN_DOMAIN", "api.example.com"),
+        ]);
+        let findings = group(&stack, &vars);
+        let relation = find(&findings, "values.implies");
+        assert_eq!(relation.status, crate::Status::Fail, "{relation:#?}");
+        assert!(relation.detail.contains("空"), "{}", relation.detail);
+    }
+
+    #[test]
+    fn missing_roles_without_declared_defaults_is_reported() {
+        let root = tmp("cred-no-defaults");
+        fs::write(
+            root.join(SCHEMA),
+            "version: 1\nrelations:\n  - id: need-role\n    when: { var: CENTER_OPEN_ADDR }\n    require:\n      cred_role_any: [api]\ncred_toml: identity/center/cred/cred.toml\n",
+        )
+        .expect("write schema");
+        fs::write(root.join("sys/merged_vars.yml"), VARS).expect("write");
+        fs::create_dir_all(root.join("identity/center/cred")).expect("mkdir");
+        fs::write(
+            root.join("identity/center/cred/cred.toml"),
+            "# roles = [\"admin\"]\n",
+        )
+        .expect("write");
+        let stack = Stack::new(&root);
+        let findings = group(&stack, &vars_of(&[("CENTER_OPEN_ADDR", "0.0.0.0:3104")]));
+        let relation = find(&findings, "values.implies");
+        assert_eq!(relation.status, crate::Status::Fail, "{relation:#?}");
+        assert!(
+            relation.detail.contains("cred_role_defaults"),
+            "{}",
+            relation.detail
         );
     }
 
