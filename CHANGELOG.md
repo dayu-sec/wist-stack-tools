@@ -4,6 +4,15 @@ All notable changes to `wist-stackcheck-core` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [未发布]
+
+### 修复
+
+- **`cred_role_any` 在 `cred.toml` 没写 `roles` 时按栈声明的默认角色回落**：
+  以前只要文件里没有 `roles` 键（接入脚本只留了注释）就直接判失败，现场必须手改
+  `cred.toml` 或再开一张接入券。新增可选的 `cred_role_defaults`（契约里声明），
+  只在**没有键**时使用；显式 `roles = []` 仍然判失败（那是“一个角色都不认”的真实配置）。
+
 ## [0.3.2] - 2026-12-10
 
 **compose 解析的四个“静默跳过”：长语法字段顺序、行尾注释、服务名引号、`user:` 语义。**
